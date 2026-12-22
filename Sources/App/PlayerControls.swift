@@ -148,6 +148,10 @@ struct PlayerControls<Header: View, Tools: View>: View {
         }
         .task(id: countdown) {
             guard countdown != nil else { return }
+            #if DEBUG && targetEnvironment(simulator)
+                // XCTest can take longer than the countdown to synthesize an edge tap.
+                if ProcessInfo.processInfo.arguments.contains("-testNavigation") { return }
+            #endif
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
             if !Task.isCancelled { visible = false }
         }

@@ -115,18 +115,8 @@ final class NavigationTests: XCTestCase {
 
         let pause = app.buttons["暂停"]
         let play = app.buttons["播放"]
-        let controls = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label == %@ OR label == %@", "暂停", "显示播放控制")
-        ).firstMatch
         func pauseAtEdge() {
-            // Controls hide after four seconds. Do the slower assertions only after pausing.
-            if !pause.exists {
-                XCTAssertTrue(controls.waitForExistence(timeout: 20), "\(engine) 未进入播放状态")
-                if !pause.exists {
-                    controls.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                    XCTAssertTrue(pause.waitForExistence(timeout: 3), "没有唤出播放控制")
-                }
-            }
+            XCTAssertTrue(pause.waitForExistence(timeout: 20), "\(engine) 未进入播放状态")
             pause.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5)).tap()
             XCTAssertTrue(play.waitForExistence(timeout: 5), "\(engine) 边缘点按未暂停")
         }
