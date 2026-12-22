@@ -1,0 +1,371 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		01A6A6A6A6A6A6A6A6A60003 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 01A6A6A6A6A6A6A6A6A60004 /* PrivacyInfo.xcprivacy */; };
+		140000000000000000000001 /* AppleRuntime.m */ = {isa = PBXBuildFile; fileRef = 120000000000000000000001; };
+		140000000000000000000002 /* ApplePython.c */ = {isa = PBXBuildFile; fileRef = 120000000000000000000002; };
+		140000000000000000000003 /* WebSniffer.swift */ = {isa = PBXBuildFile; fileRef = 120000000000000000000003; };
+		140000000000000000000004 /* PluginWindowView.swift */ = {isa = PBXBuildFile; fileRef = 120000000000000000000004; };
+		160000000000000000000001 /* TVCore */ = {isa = PBXBuildFile; productRef = 160000000000000000000002; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		170000000000000000000001 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 01A6A6A6A6A6A6A6A6A60001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 01A6A6A6A6A6A6A6A6A60002;
+			remoteInfo = YuanyuanTV;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		170000000000000000000002 /* NavigationTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NavigationTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		01A6A6A6A6A6A6A6A6A60004 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		01A6A6A6A6A6A6A6A6A60005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		01A6A6A6A6A6A6A6A6A60006 /* YuanyuanTV.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = YuanyuanTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		120000000000000000000001 /* AppleRuntime.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "build/tvbox-silicon/Runtime/AppleRuntime/Native/AppleRuntime.m"; sourceTree = SOURCE_ROOT; };
+		120000000000000000000002 /* ApplePython.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "build/tvbox-silicon/Runtime/AppleRuntime/Native/ApplePython.c"; sourceTree = SOURCE_ROOT; };
+		120000000000000000000003 /* WebSniffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "build/tvbox-silicon/App/WebSniffer.swift"; sourceTree = SOURCE_ROOT; };
+		120000000000000000000004 /* PluginWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "build/PluginWindowView.swift"; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		170000000000000000000003 /* Navigation */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Tests/Navigation;
+			sourceTree = "<group>";
+		};
+		01A6A6A6A6A6A6A6A6A60007 /* Sources */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		01A6A6A6A6A6A6A6A6A60008 /* Resources */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Resources;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		170000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		01A6A6A6A6A6A6A6A6A60009 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (160000000000000000000001,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		01A6A6A6A6A6A6A6A6A60010 = {
+			isa = PBXGroup;
+			children = (
+				01A6A6A6A6A6A6A6A6A60007 /* Sources */,
+				01A6A6A6A6A6A6A6A6A60008 /* Resources */,
+				170000000000000000000003 /* Navigation */,
+				120000000000000000000001 /* AppleRuntime.m */,
+				120000000000000000000002 /* ApplePython.c */,
+				120000000000000000000003 /* WebSniffer.swift */,
+				120000000000000000000004 /* PluginWindowView.swift */,
+				01A6A6A6A6A6A6A6A6A60011 /* Config */,
+				01A6A6A6A6A6A6A6A6A60012 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		01A6A6A6A6A6A6A6A6A60011 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				01A6A6A6A6A6A6A6A6A60005 /* Info.plist */,
+				01A6A6A6A6A6A6A6A6A60004 /* PrivacyInfo.xcprivacy */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		01A6A6A6A6A6A6A6A6A60012 /* Products */ = {
+			isa = PBXGroup;
+			children = (01A6A6A6A6A6A6A6A6A60006 /* YuanyuanTV.app */, 170000000000000000000002 /* NavigationTests.xctest */,);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		170000000000000000000005 /* NavigationTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 170000000000000000000006;
+			buildPhases = (
+				170000000000000000000007 /* Sources */,
+				170000000000000000000004 /* Frameworks */,
+			);
+			buildRules = ();
+			dependencies = (170000000000000000000008 /* YuanyuanTV */,);
+			fileSystemSynchronizedGroups = (170000000000000000000003 /* Navigation */,);
+			name = NavigationTests;
+			productName = NavigationTests;
+			productReference = 170000000000000000000002 /* NavigationTests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		01A6A6A6A6A6A6A6A6A60002 /* YuanyuanTV */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 01A6A6A6A6A6A6A6A6A60013 /* Build configuration list for PBXNativeTarget "YuanyuanTV" */;
+			buildPhases = (
+				01A6A6A6A6A6A6A6A6A60014 /* Sources */,
+				01A6A6A6A6A6A6A6A6A60009 /* Frameworks */,
+				01A6A6A6A6A6A6A6A6A60015 /* Resources */,
+				160000000000000000000004 /* Embed TVBox */,
+			);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (
+				01A6A6A6A6A6A6A6A6A60007 /* Sources */,
+				01A6A6A6A6A6A6A6A6A60008 /* Resources */,
+			);
+			name = YuanyuanTV;
+			packageProductDependencies = (160000000000000000000002 /* TVCore */,);
+			productName = YuanyuanTV;
+			productReference = 01A6A6A6A6A6A6A6A6A60006 /* YuanyuanTV.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		01A6A6A6A6A6A6A6A6A60001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					01A6A6A6A6A6A6A6A6A60002 = {CreatedOnToolsVersion = 16.0; };
+					170000000000000000000005 = {CreatedOnToolsVersion = 16.0; TestTargetID = 01A6A6A6A6A6A6A6A6A60002; };
+				};
+			};
+			buildConfigurationList = 01A6A6A6A6A6A6A6A6A60016 /* Build configuration list for PBXProject "YuanyuanTV" */;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", Base,);
+			mainGroup = 01A6A6A6A6A6A6A6A6A60010;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 01A6A6A6A6A6A6A6A6A60012 /* Products */;
+			packageReferences = (160000000000000000000003 /* TVCore */,);
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (01A6A6A6A6A6A6A6A6A60002 /* YuanyuanTV */, 170000000000000000000005 /* NavigationTests */,);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		01A6A6A6A6A6A6A6A6A60015 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (01A6A6A6A6A6A6A6A6A60003 /* PrivacyInfo.xcprivacy in Resources */,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		170000000000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		01A6A6A6A6A6A6A6A6A60014 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (140000000000000000000001, 140000000000000000000002, 140000000000000000000003, 140000000000000000000004,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		170000000000000000000008 /* YuanyuanTV */ = {
+			isa = PBXTargetDependency;
+			target = 01A6A6A6A6A6A6A6A6A60002 /* YuanyuanTV */;
+			targetProxy = 170000000000000000000001;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		160000000000000000000003 /* TVCore */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "build/tvbox-silicon/Packages/TVCore";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		160000000000000000000002 /* TVCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 160000000000000000000003;
+			productName = TVCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		160000000000000000000004 /* Embed TVBox */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			name = "Embed TVBox";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "bash \"$SRCROOT/scripts/embed-tvbox.sh\"";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		170000000000000000000009 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.yuanyuan.tv.ios.NavigationTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = YuanyuanTV;
+			};
+			name = Debug;
+		};
+		170000000000000000000010 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.yuanyuan.tv.ios.NavigationTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = YuanyuanTV;
+			};
+			name = Release;
+		};
+		01A6A6A6A6A6A6A6A6A60017 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		01A6A6A6A6A6A6A6A6A60018 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		01A6A6A6A6A6A6A6A6A60019 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 14;
+				ARCHS = arm64;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				STRIP_STYLE = "non-global";
+				TVBOX_RUNTIME = "$(SRCROOT)/build/tvbox-silicon/build/AppleRuntime/$(PLATFORM_NAME)";
+				HEADER_SEARCH_PATHS = ("$(inherited)", "$(TVBOX_RUNTIME)/include",);
+				OTHER_LDFLAGS = ("$(inherited)", "-Wl,-force_load,$(TVBOX_RUNTIME)/lib/libTVAppleRuntime.a", "-Wl,-export_dynamic", "-lc++", "-lz", "-liconv", "-framework", Security, "-framework", CoreGraphics,);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Config/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				MARKETING_VERSION = 1.2.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.yuanyuan.tv.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		01A6A6A6A6A6A6A6A6A60020 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 14;
+				ARCHS = arm64;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				STRIP_STYLE = "non-global";
+				TVBOX_RUNTIME = "$(SRCROOT)/build/tvbox-silicon/build/AppleRuntime/$(PLATFORM_NAME)";
+				HEADER_SEARCH_PATHS = ("$(inherited)", "$(TVBOX_RUNTIME)/include",);
+				OTHER_LDFLAGS = ("$(inherited)", "-Wl,-force_load,$(TVBOX_RUNTIME)/lib/libTVAppleRuntime.a", "-Wl,-export_dynamic", "-lc++", "-lz", "-liconv", "-framework", Security, "-framework", CoreGraphics,);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Config/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				MARKETING_VERSION = 1.2.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.yuanyuan.tv.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		170000000000000000000006 /* NavigationTests */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				170000000000000000000009 /* Debug */,
+				170000000000000000000010 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		01A6A6A6A6A6A6A6A6A60013 /* Build configuration list for PBXNativeTarget "YuanyuanTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				01A6A6A6A6A6A6A6A6A60019 /* Debug */,
+				01A6A6A6A6A6A6A6A6A60020 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		01A6A6A6A6A6A6A6A6A60016 /* Build configuration list for PBXProject "YuanyuanTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				01A6A6A6A6A6A6A6A6A60017 /* Debug */,
+				01A6A6A6A6A6A6A6A6A60018 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 01A6A6A6A6A6A6A6A6A60001 /* Project object */;
+}

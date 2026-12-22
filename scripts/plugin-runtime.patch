@@ -1,0 +1,345 @@
+--- a/BoundedHTTPData.swift
++++ b/BoundedHTTPData.swift
+@@ -6,1 +6,1 @@
+-enum BoundedHTTPData {
++public enum BoundedHTTPData {
+@@ -12,1 +12,1 @@
+-    static func load(_ request: URLRequest, session: URLSession, maximumBytes: Int,
++    public static func load(_ request: URLRequest, session: URLSession, maximumBytes: Int,
+--- a/CloudStreams.swift
++++ b/CloudStreams.swift
+@@ -165,1 +165,5 @@
+-        return MediaSniff.kind(head) == .repackage
++        let kind = MediaSniff.kind(head)
++        if kind == .transportStream, let types = HLSPicture.transportStreamVideoTypes(head) {
++            return HLSPicture.onlyHEVC(types)
++        }
++        return kind == .repackage
+@@ -307,10 +307,14 @@
+             var size = bytes[at..<at + 4].reduce(0) { $0 << 8 | Int($1) }
+             let type = String(decoding: bytes[at + 4..<at + 8], as: UTF8.self)
++            let headerSize = size == 1 ? 16 : 8
+             if size == 1 {
+                 guard at + 16 <= bytes.count else { return nil }
+                 size = bytes[at + 8..<at + 16].reduce(0) { $0 << 8 | Int($1) }
+-            }
+-            if type == "moov" { return at..<(size == 0 ? length : min(length, at + size)) }
+-            guard size >= 8, at + size < length else { return nil }
++            } else if size == 0 {
++                size = length - at
++            }
++            guard size >= headerSize, size <= length - at else { return nil }
++            if type == "moov" { return size > headerSize ? at..<(at + size) : nil }
++            guard at + size < length else { return nil }
+             if type == "mdat" { return at + size..<length }
+             at += size
+@@ -404,4 +408,6 @@
+     nonisolated(unsafe) static var retryBase = 0.5
+     private var cache: [Int: Data] = [:]
++    /// Only chunks whose HEVC tags changed need a second copy, evicted with the playable bytes.
++    private var originals: [Int: Data] = [:]
+     private var recent: [Int] = []
+     private var inflight: [Int: Task<Data, Error>] = [:]
+@@ -412,4 +418,5 @@
+     /// before it has read the index: nothing in them is retagged (`playableSampleEntries`).
+     private var indexBytes: Range<Int>?
++    private var frontIndex: Bool?
+     /// The bytes of chunks still arriving, by the download that is filling them.
+     private var partial: [Int: (download: UUID, bytes: Data)] = [:]
+@@ -491,9 +498,8 @@
+         // Its first bytes say what it is: no need to wait for the rest of the chunk.
+         let head = try await arrived(0, past: 4095)
+-        fetchIndexEarly()
++        fetchIndexEarly(head)
+         let value = try CloudStreams.contentType(head, name: source.name)
+         type = value
+         // The first chunk says exactly where the index is, when it doesn't fit in the last chunk: ask for all of it now.
+-        indexBytes = CloudStreams.indexRange(head, length: source.length)
+         if let range = indexBytes, range.lowerBound >= Self.chunkSize, !range.isEmpty {
+             let first = range.lowerBound / Self.chunkSize
+@@ -508,5 +514,5 @@
+     func head() async -> Data? {
+         let head = try? await arrived(0, past: DiscImage.headLength - 1).prefix(DiscImage.headLength)
+-        fetchIndexEarly()
++        if let head { fetchIndexEarly(head) }
+         return head
+     }
+@@ -515,15 +521,28 @@
+     /// once the first bytes came, not a whole chunk's download later. Not before: a drive that caps connections
+     /// refuses one past its limit, and before it served any bytes that reads as a refused link.
+-    private func fetchIndexEarly() {
+-        guard chunks > 3, ["mp4", "m4v", "mov"].contains((source.name as NSString).pathExtension.lowercased()),
++    private func fetchIndexEarly(_ head: Data) {
++        if indexBytes == nil { indexBytes = CloudStreams.indexRange(head, length: source.length) }
++        guard chunks > 3, !hasFrontIndex(head),
++              ["mp4", "m4v", "mov"].contains((source.name as NSString).pathExtension.lowercased()),
+               cache[chunks - 1] == nil, inflight[chunks - 1] == nil else { return }
+         _ = start(chunks - 1)
+     }
+
+-    /// From now on the bytes stay as stored; chunks already retagged are fetched again.
++    /// A fragmented MP4 can carry its random access index at the end even when moov is first.
++    private func hasFrontIndex(_ data: Data) -> Bool {
++        if let frontIndex { return frontIndex }
++        guard let range = indexBytes, range.upperBound < sourceLength, range.upperBound <= data.count else { return false }
++        let complete = data.range(of: Data("mvex".utf8), in: range) == nil
++            && data.range(of: Data("trak".utf8), in: range) != nil
++        frontIndex = complete
++        return complete
++    }
++
++    /// Restore the original sample entries for the remuxer without downloading cached chunks again.
+     func keepSampleEntries() {
+         guard rewritesSampleEntries else { return }
+         rewritesSampleEntries = false
+-        cache.removeAll(); recent.removeAll()
++        for (index, bytes) in originals { cache[index] = bytes }
++        originals.removeAll()
+     }
+
+@@ -585,4 +604,13 @@
+     /// The chunk, or as much of it as has arrived when that reaches past `offset` (progressive streams).
+     private func available(_ index: Int, from offset: Int) async throws -> Data {
++        // A front-loaded MP4 is safe to retag as soon as its whole moov is in the first chunk.
++        if index == 0, rewritesSampleEntries, cache[index] == nil, frontIndex != false,
++           let end = indexBytes?.upperBound, end < min(Self.chunkSize, sourceLength) {
++            let data = try await arrived(index, past: max(offset, end - 1))
++            if hasFrontIndex(data) {
++                guard rewritesSampleEntries, offset < end else { return data }
++                return CloudStreams.playableSampleEntries(data)
++            }
++        }
+         let bytes = index * Self.chunkSize..<(index + 1) * Self.chunkSize
+         let clear = progressive || !rewritesSampleEntries || indexBytes.map { !$0.overlaps(bytes) } == true
+@@ -593,4 +621,5 @@
+     /// The chunk's bytes so far once they reach past `offset`, or the whole chunk.
+     private func arrived(_ index: Int, past offset: Int) async throws -> Data {
++        if cache[index] != nil { return try await chunk(index) }
+         waiting[index, default: 0] += 1
+         defer { waiting[index, default: 1] -= 1; if waiting[index] == 0 { waiting[index] = nil } }
+@@ -848,7 +877,12 @@
+                 partial[index] = nil
+                 let playable = rewritesSampleEntries ? CloudStreams.playableSampleEntries(bytes) : bytes
++                if playable != bytes { originals[index] = bytes }
+                 cache[index] = playable
+                 recent.removeAll { $0 == index }; recent.append(index)
+-                while recent.count > cacheLimit { cache[recent.removeFirst()] = nil }
++                while recent.count > cacheLimit {
++                    let dropped = recent.removeFirst()
++                    cache[dropped] = nil
++                    originals[dropped] = nil
++                }
+                 updateBufferedAhead()
+                 return playable
+@@ -1011,5 +1045,6 @@
+     func clear() {
+         for task in inflight.values { task.cancel() }
+-        inflight.removeAll(); cache.removeAll(); recent.removeAll(); readers.removeAll(); waiting.removeAll(); partial.removeAll()
++        inflight.removeAll(); cache.removeAll(); originals.removeAll(); recent.removeAll()
++        readers.removeAll(); waiting.removeAll(); partial.removeAll()
+         lastReadEnd = nil
+         bufferedAhead.withLock { $0 = 0 }
+--- a/EmbeddedJarHost.swift
++++ b/EmbeddedJarHost.swift
+@@ -14,8 +14,8 @@
+ /// long-lived desktop JVM (`PluginProcess`), which has a JIT and needs no embedding.
+ public actor EmbeddedJarHost {
+     public static let shared = EmbeddedJarHost()
+-    /// Plugin searches at once: the Java lane of `SearchWidths`, 5 unless the viewer changed it.
+-    public static var searchWidth: Int { SearchWidths.width(.java) }
++    /// Six initial searches and four more when the first requests take time.
++    public static let searchWidth = 10
+     public static var available: Bool {
+         #if os(macOS)
+         PluginProcess.available
+@@ -76,10 +76,10 @@
+
+     /// The CDN address and headers behind a plugin's cloud-drive or media proxy address, or nil
+     /// when the plugin did not reveal them. The app then streams the file itself (`CloudStreams`).
+-    public func directMedia(_ url: URL) async -> CloudStreams.Source? {
++    public func directMedia(_ url: URL, opening: Bool = false) async -> CloudStreams.Source? {
+         guard Self.isPluginProxy(url),
+               Self.available, let resources = Bundle.main.resourcePath,
+-              let input = try? JSONEncoder().encode(["command": "directMedia", "url": url.absoluteString]),
++              let input = try? JSONEncoder().encode(["command": "directMedia", "url": url.absoluteString, "opening": String(opening)]),
+               let response = try? await worker.immediate(resources: resources, json: String(decoding: input, as: UTF8.self)),
+               let envelope = try? JSONDecoder().decode([String: JSONValue].self, from: Data(response.utf8)),
+               case .object(let media)? = envelope["result"],
+@@ -114,8 +114,7 @@
+         }
+         try Task.checkCancellation()
+         try Self.refuseWebPage(data)
+-        progress?.report(.verifying)
+-        let (digest, jar) = try Self.store(data)
++        let (digest, jar) = try store(data, progress: progress)
+         let key = profileKey + "-" + digest
+         let job = root.appendingPathComponent(key, isDirectory: true)
+         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
+@@ -123,6 +122,7 @@
+         let ext = try value?.string ?? value.map { String(decoding: try encoder.encode($0), as: UTF8.self) } ?? ""
+         // Preserve existing account/preferences location when adding content-based session identity.
+         // Sources from the same archive share one runtime: its Init and native guard load once.
++        let scope = PluginChecksum.sha256(Data(configurationOrigin.absoluteString.utf8))
+         let runtime = root.appendingPathComponent("Runtimes", isDirectory: true).appendingPathComponent(digest, isDirectory: true)
+         var input: [String: JSONValue] = ["session": .string(key), "runtime": .string(digest), "runtimeCache": .string(runtime.path), "jar": .string(jar.path), "cache": .string(job.path), "conversionCache": .string(root.appendingPathComponent("Converted").path), "profile": .string(root.appendingPathComponent(profileKey).appendingPathComponent("profile").path), "api": .string(site.api), "key": .string(site.sourceKey), "ext": .string(ext)]
+         // Plugins read the loaded subscription from the host app's database (see HostDatabase.java).
+@@ -133,6 +133,9 @@
+         // The embedded JVM cannot restart, so a new sign-in opens a fresh session for the source.
+         let accounts = CloudDriveAccounts.revision
+         if !accounts.isEmpty { input["session"] = .string(key + "-" + accounts) }
++        // A different subscription or sign-in must not inherit a previous loader's static state.
++        input["runtime"] = .string(digest + "-" + scope + "-" + accounts)
++        input["guardProfile"] = .string(runtime.appendingPathComponent(scope, isDirectory: true).path)
+         #endif
+         progress?.report(.queued)
+         let monitor = progress?.observe(job.appendingPathComponent("preparation-progress.json"))
+@@ -191,2 +194,6 @@
+         let answer = try JSONDecoder().decode([String: JSONValue].self, from: Data(result.utf8))
++        if answer["hostAdmission"]?.string == "pending", let list = answer["list"]?.array,
++           list.count == 1, list.first?.object?["vod_id"]?.string == "__host_pending__" {
++            throw TVError.unsupported("插件验证尚未完成，请稍后重试。若一直无法通过，请切换订阅。")
++        }
+         // An empty page from a source that recently had content is a failure the plugin swallowed.
+@@ -204,15 +211,22 @@
+         }
+     }
+
+-    /// Keeps a downloaded archive as Jars/<SHA-256>.jar, where the host reads it.
+-    static func store(_ data: Data) throws -> (digest: String, file: URL) {
++    private var lastArchive: (data: Data, digest: String, file: URL)?
++
++    /// Reuse the digest across searches. Compare the file byte-for-byte even when its size and timestamp match.
++    private func store(_ data: Data, progress: PluginPreparation? = nil) throws -> (digest: String, file: URL) {
++        if let lastArchive, lastArchive.data == data, (try? Data(contentsOf: lastArchive.file, options: .mappedIfSafe)) == data {
++            return (lastArchive.digest, lastArchive.file)
++        }
++        progress?.report(.verifying)
+         let digest = PluginChecksum.sha256(data)
+-        let archives = storageRoot.appendingPathComponent("Jars", isDirectory: true)
++        let archives = Self.storageRoot.appendingPathComponent("Jars", isDirectory: true)
+         try FileManager.default.createDirectory(at: archives, withIntermediateDirectories: true)
+         let jar = archives.appendingPathComponent(digest + ".jar")
+-        if (try? Data(contentsOf: jar)).map(PluginChecksum.sha256) != digest {
++        if (try? Data(contentsOf: jar, options: .mappedIfSafe)) != data {
+             try data.write(to: jar, options: .atomic)
+         }
++        lastArchive = (data, digest, jar)
+         return (digest, jar)
+     }
+
+@@ -234,7 +248,7 @@
+         guard Self.available, let resources = Bundle.main.resourcePath else { throw TVError.unsupported("The on-device plugin runtime is missing from this build.") }
+         let data = try await PluginDownloads.shared.data(at: jarURL, http: http)
+         try Self.refuseWebPage(data)
+-        let (digest, jar) = try Self.store(data)
++        let (digest, jar) = try store(data)
+         if isDone(digest) { return ConversionBatch(digest: digest, skipped: true) }
+         let input: [String: JSONValue] = [
+             "command": .string("convertAhead"), "jar": .string(jar.path),
+@@ -292,7 +306,8 @@
+     static func deadline(_ kind: String) -> Double {
+         switch kind {
+         case "play": 90
+-        case "search", "proxy": 60
++        case "search", "detail": 30
++        case "proxy": 60
+         default: 150
+         }
+     }
+--- a/PluginWarmUp.swift
++++ b/PluginWarmUp.swift
+@@ -2,7 +2,7 @@
+ import Network
+ import os
+
+-/// Opens the source the viewer watched last a few seconds after launch, before anyone asks for it (#3796). The first
++/// Opens a trusted source at launch, before anyone asks for it. The first
+ /// request to a JAR source after launch starts the embedded JVM (about 1 s) and runs the spider's init (seconds more on
+ /// the interpreter: some hash a helper archive of several MB, then try to start it, which iOS refuses). Done ahead,
+ /// that request only waits for the source's own server.
+@@ -11,9 +11,6 @@
+ /// nothing (an init may download its helper) with the device in a state for extra work. iOS and tvOS: the Mac's JVM
+ /// starts in a moment.
+ public enum PluginWarmUp {
+-    /// Lets launch and the first screen settle first.
+-    static let delay: Duration = .seconds(3)
+-
+     struct Conditions: Equatable {
+         var lowPower: Bool
+         var thermal: ProcessInfo.ThermalState
+@@ -30,32 +27,26 @@
+     private static let opened = OSAllocatedUnfairLock(initialState: Set<String>())
+
+     /// Sources whose requests run a JAR spider in the embedded JVM, as `PluginConversionAhead.archives` picks them.
+-    static func eligible(_ site: Site) -> Bool {
++    public static func eligible(_ site: Site) -> Bool {
+         site.runtime == .jar && !site.isBuiltIn && !site.native && !site.runsLitePort && site.api.hasPrefix("csp_")
+     }
+
+-    /// Opens `client`'s source after `delay`, when it runs a JAR spider and the device allows it.
+-    public static func start(_ client: CatalogClient) {
++    /// The caller owns the task so changing the subscription can cancel a pending start.
++    public static func start(_ client: CatalogClient, revision: UUID) async {
+         #if os(iOS) || os(tvOS)
+         guard EmbeddedJarHost.available, eligible(client.site) else { return }
+-        let id = SourceHealth.key(client.site, origin: client.origin)
+-        guard opened.withLock({ $0.insert(id).inserted }) else { return }
+-        Task.detached(priority: .utility) {
+-            guard (try? await Task.sleep(for: delay)) != nil else { return }
+-            let conditions = await current()
+-            guard conditions.allowsWarmUp else {
+-                Diagnostics.shared.record(.info, "jar.warm", "source=\(client.site.key) skipped lowPower=\(conditions.lowPower) metered=\(conditions.metered) thermal=\(conditions.thermal.rawValue)")
+-                opened.withLock { _ = $0.remove(id) }
+-                return
+-            }
+-            let began = ContinuousClock.now
+-            do {
+-                try await client.warmPlugin()
+-                Diagnostics.shared.record(.info, "jar.warm", String(format: "source=%@ opened in %.2fs", client.site.key, began.duration(to: .now).seconds))
+-            } catch {
+-                // The source reports its own failures when the viewer opens it.
+-                Diagnostics.shared.record(.info, "jar.warm", "source=\(client.site.key) failed: \(error.localizedDescription)")
+-            }
++        guard let archive = try? client.site.pluginURL(origin: client.origin, fallback: client.jarURL) else { return }
++        let id = revision.uuidString + "\n" + archive.absoluteString + "\n" + CloudDriveAccounts.revision
++        guard !opened.withLock({ $0.contains(id) }) else { return }
++        let conditions = await current()
++        guard conditions.allowsWarmUp, !Task.isCancelled, opened.withLock({ $0.insert(id).inserted }) else { return }
++        let began = ContinuousClock.now
++        do {
++            try await client.warmPlugin()
++            Diagnostics.shared.record(.info, "jar.warm", String(format: "opened in %.2fs", began.duration(to: .now).seconds))
++        } catch {
++            opened.withLock { _ = $0.remove(id) }
++            Diagnostics.shared.record(.info, "jar.warm", "Could not prepare the plugin ahead of time")
+         }
+         #endif
+     }
+--- a/Catalog.swift
++++ b/Catalog.swift
+@@ -373,6 +373,7 @@
+     public let http: HTTPClient
+     public let jarURL: URL?
+     /// The subscription's parse services, used when a source hands back a web player page.
++    private var playbackFlags: [String] = []
+     public private(set) var parses: [ParseService] = []
+     public private(set) var sniffAds: [String] = []
+     public private(set) var sniffRules: [SniffRule] = []
+@@ -388,6 +389,7 @@
+     }
+     public func applying(_ subscription: Subscription) -> CatalogClient {
+         var client = with(parses: subscription.parseServices)
++        client.playbackFlags = subscription.raw["flags"]?.array?.compactMap(\.string) ?? []
+         client.sniffAds = subscription.sniffAds
+         client.sniffRules = subscription.sniffRules
+         return client
+@@ -760,6 +762,9 @@
+             if !forDownload { CatPawDanmaku.remember(self) }
+             var params = ["play": episode.address, "flag": episode.flag]
+             if site.type == 3 { params["detailID"] = episode.videoID }
++            if site.runtime == .jar, !playbackFlags.isEmpty {
++                params["_flags"] = String(decoding: try JSONEncoder().encode(playbackFlags), as: UTF8.self)
++            }
+             let result = try await request(params)
+             if let message = Self.providerError(result) { throw TVError.unsupported(message) }
+             if let fields = result["header"]?.object { headers.merge(fields.compactMapValues(\.string)) { _, new in new } }

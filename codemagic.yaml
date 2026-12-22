@@ -1,0 +1,77 @@
+workflows:
+  ios-unsigned:
+    name: YuanyuanTV iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: "26.6"
+      java: 21
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/build/tvbox-silicon/build/AppleRuntime
+        - $CM_BUILD_DIR/build/tvbox-silicon/build/FFmpeg
+        - $CM_BUILD_DIR/build/tvbox-silicon/build/LibASS
+        - $CM_BUILD_DIR/build/tvbox-silicon/build/MPV
+    scripts:
+      - name: Test core
+        script: swift test
+      - name: Prepare device and simulator runtimes
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          xcodebuild -version
+          test -x "$JAVA_HOME/bin/javac"
+          for tool in autoconf make maven cmake pkgconf; do
+            brew list --versions "$tool" >/dev/null || brew install "$tool"
+          done
+          export PATH="$JAVA_HOME/bin:$(brew --prefix make)/libexec/gnubin:$PATH"
+          # Codemagic caches paths per workflow, even across changes to the pinned runtime.
+          # update-java-host.sh recompiles and checks the patched classes on every build.
+          key=$(shasum -a 256 scripts/tvbox-revision scripts/prepare-tvbox.sh)
+          for product in AppleRuntime FFmpeg LibASS; do
+            dir="build/tvbox-silicon/build/$product"
+            if [ -d "$dir" ] && [ "$(sed '/  scripts\/java-host\.patch$/d' "$dir/.runtime-key" 2>/dev/null || true)" != "$key" ]; then
+              mv "$dir" "$dir.stale"
+            fi
+          done
+          # OpenJDK builds a host JDK for jlink on a cold cache.
+          check_metal() {
+            xcrun -sdk macosx metal --version && xcrun -sdk macosx metallib -help >/dev/null
+          }
+          if [ ! -f build/tvbox-silicon/build/AppleRuntime/.runtime-key ] && ! check_metal; then
+            metal_dir=$(mktemp -d)
+            xcodebuild -downloadComponent metalToolchain -exportPath "$metal_dir"
+            if ! (xcodebuild -importComponent metalToolchain -importPath "$metal_dir"/MetalToolchain-*.exportedBundle && xcrun --kill-cache && check_metal); then
+              # OpenJDK also accepts the tools on PATH if Xcode has not registered them yet.
+              dmg=$(find "$metal_dir" -name '*.dmg' -print -quit)
+              test -f "$dmg"
+              hdiutil attach -readonly -nobrowse -mountpoint "$PWD/metal-mount" "$dmg"
+              trap 'hdiutil detach "$CM_BUILD_DIR/metal-mount"' EXIT
+              compiler=$(find "$PWD/metal-mount" -path '*/bin/metal' -print -quit)
+              test -x "$compiler"
+              export PATH="$(dirname "$compiler"):$PATH"
+              metal --version
+              metallib -help >/dev/null
+            fi
+          fi
+          bash scripts/prepare-tvbox.sh
+          for product in AppleRuntime FFmpeg LibASS; do
+            echo "$key" > "build/tvbox-silicon/build/$product/.runtime-key"
+          done
+      - name: Prepare mpv for iPhone and Simulator
+        script: bash scripts/prepare-mpv.sh
+      - name: Build for iPhone Simulator
+        script: bash scripts/build-simulator.sh
+      - name: Test playback, navigation and source switching
+        script: bash Tests/Playback/run.sh -offlineAudio
+      - name: Build and verify unsigned iPhone IPA
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          bash scripts/build-ipa.sh
+          cd build
+          shasum -a 256 YuanyuanTV.ipa > YuanyuanTV.ipa.sha256
+    artifacts:
+      - build/YuanyuanTV.ipa
+      - build/YuanyuanTV.ipa.sha256
+      - build/Previews/*.png

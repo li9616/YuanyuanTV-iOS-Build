@@ -1,0 +1,49 @@
+--- a/TVCore/MPVPlayer.swift
++++ b/TVCore/MPVPlayer.swift
+@@ -12,3 +12,3 @@
+     public enum Event: Sendable {
+-        case fileLoaded
++        case fileLoaded, seek
+         /// The first frame after a load or a seek is on its way to the screen.
+@@ -32,2 +32,3 @@
+     public let layer: AVSampleBufferDisplayLayer
++    public var frameTime: Double { tvmpv_frame_time(Unmanaged.passUnretained(layer).toOpaque()) }
+     /// Called on the player's event queue.
+@@ -56,3 +57,3 @@
+
+-    deinit { stop() }
++    deinit { shutDown(keeping: nil) }
+
+@@ -84,2 +85,8 @@
+         #endif
++        #if DEBUG && targetEnvironment(simulator)
++        // Decode both tracks without depending on the CI machine's virtual speaker.
++        if ProcessInfo.processInfo.arguments.contains("-offlineAudio") { try set("ao", "null") }
++        #endif
++        // A queued mute command can lose the race with the first audio buffer.
++        try set("mute", "yes")
+         try set("keep-open", "yes")
+@@ -110,3 +117,6 @@
+     /// destroyed on the event queue, after any event drain that is still running (it must not overlap one).
+-    public func stop() {
++    public func stop() { shutDown(keeping: self) }
++
++    // The stream callback holds an unretained player pointer until the core has stopped.
++    private func shutDown(keeping owner: MPVPlayer?) {
+         lock.lock()
+@@ -121,3 +131,3 @@
+             guard let pointer = UnsafeMutableRawPointer(bitPattern: address) else { return }
+-            mpv_terminate_destroy(OpaquePointer(pointer))
++            withExtendedLifetime(owner) { mpv_terminate_destroy(OpaquePointer(pointer)) }
+             // Closed once mpv, which may still be reading them, is gone.
+@@ -252,2 +262,3 @@
+             case MPV_EVENT_FILE_LOADED: onEvent?(.fileLoaded)
++            case MPV_EVENT_SEEK: onEvent?(.seek)
+             case MPV_EVENT_PLAYBACK_RESTART: onEvent?(.playbackRestart)
+--- a/TVMPV/include/TVMPV.h
++++ b/TVMPV/include/TVMPV.h
+@@ -10,3 +10,4 @@
+ unsigned long tvmpv_client_api_version(void);
++double tvmpv_frame_time(void *layer);
+
+ #endif

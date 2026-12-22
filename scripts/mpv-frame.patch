@@ -1,0 +1,22 @@
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -42,2 +42,11 @@
+ #import <TargetConditionals.h>
++#import <objc/runtime.h>
++
++// A seek keeps the old image visible. Mark only new video buffers, never subtitle redraws.
++static char frameKey;
++double tvmpv_frame_time(void *layer);
++double tvmpv_frame_time(void *layer)
++{
++    return [objc_getAssociatedObject((__bridge id)layer, &frameKey) doubleValue];
++}
+
+@@ -1048,2 +1057,3 @@
+         [p->displayLayer enqueueSampleBuffer:buf];
++        objc_setAssociatedObject(p->displayLayer, &frameKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN);
+         CFRelease(buf);
+@@ -1189,2 +1199,3 @@
+         clear_subtitle_state(vo);
++        objc_setAssociatedObject(p->displayLayer, &frameKey, nil, OBJC_ASSOCIATION_RETAIN);
+         [p->displayLayer flush];

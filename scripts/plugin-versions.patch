@@ -1,0 +1,105 @@
+--- a/Network.swift
++++ b/Network.swift
+@@ -5,6 +5,17 @@
+     // Subscription hosts often send a landing page to browser user agents.
+     public static let subscriptionUserAgent = "okhttp/3.12.13"
+     public let session: URLSession
++    /// The app scopes entry packages to the subscription the viewer approved.
++    public var pluginPackage: (@Sendable (URL, PluginPreparation?) async throws -> Data)?
++    /// An isolated transfer keeps the mirror, size limit and progress support. No expiry or shared cache.
++    public func freshPlugin(at url: URL, progress: PluginPreparation?) async throws -> Data {
++        try await PluginDownloads().data(at: url, http: self) { stage, received, expected in
++            progress?.report(stage, received: received, expected: expected)
++        }
++    }
++    public static func cachedPlugin(at url: URL) async -> Data? {
++        await PluginDownloads.shared.cachedPackage(at: url)
++    }
+     let mirrors: GitHubMirrors
+     public init(session: URLSession = .shared) { self.init(session: session, mirrors: .shared) }
+     init(session: URLSession, mirrors: GitHubMirrors) { self.session = session; self.mirrors = mirrors }
+--- a/PluginDownloads.swift
++++ b/PluginDownloads.swift
+@@ -109,6 +109,8 @@
+               PluginChecksum.sha256(data) == metadata.sha256 else { return nil }
+         return (metadata, data)
+     }
++    /// Read an existing, verified copy on upgrade without starting a background refresh.
++    func cachedPackage(at url: URL) -> Data? { read(url)?.1 }
+     private func save(_ data: Data, metadata: Metadata, url: URL) {
+         guard let directory, let file = metadataURL(url), let artifact = artifactURL(metadata.sha256) else { return }
+         do {
+--- a/PluginLocator.swift
++++ b/PluginLocator.swift
+@@ -5,6 +5,7 @@
+ /// Another archive's version of the same spider may work with this source's configuration.
+ public struct PluginIncompatible: LocalizedError, Sendable {
+     public let message: String
++    public var unsupportedRuntime = false
+     public var errorDescription: String? { message }
+ }
+
+--- a/EmbeddedJarHost.swift
++++ b/EmbeddedJarHost.swift
+@@ -107,10 +107,14 @@
+         let identity = Data((jarURL.absoluteString + site.key + configurationOrigin.absoluteString).utf8) + (try encoder.encode(site.raw))
+         let profileKey = PluginChecksum.sha256(identity)
+         let root = Self.storageRoot
+-        // Revalidate even when a session exists: a changed JAR at the same URL
+-        // gets a new session, while unchanged bytes retain their conversion cache.
+-        let data = try await PluginDownloads.shared.data(at: jarURL, http: http) { stage, received, expected in
+-            progress?.report(stage, received: received, expected: expected)
++        let data: Data
++        if let package = http.pluginPackage {
++            progress?.report(.checking)
++            data = try await package(jarURL, progress)
++        } else {
++            data = try await PluginDownloads.shared.data(at: jarURL, http: http) { stage, received, expected in
++                progress?.report(stage, received: received, expected: expected)
++            }
+         }
+         try Task.checkCancellation()
+         try Self.refuseWebPage(data)
+@@ -186,7 +190,10 @@
+             if let name = envelope["error"]?.string.flatMap(PluginClassMissing.className(in:)) {
+                 throw PluginClassMissing(className: name, message: message)
+             }
+-            if PluginFailure.inPlugin(envelope) { throw PluginIncompatible(message: message) }
++            let incompatible = ["unsupported_android", "unsupported_native_library", "class_conversion"].contains(envelope["errorCode"]?.string ?? "")
++            if incompatible || PluginFailure.inPlugin(envelope) {
++                throw PluginIncompatible(message: message, unsupportedRuntime: incompatible)
++            }
+             throw TVError.unsupported(message)
+         }
+         guard let result = envelope["result"]?.string else { throw TVError.unsupported("The plugin returned no content.") }
+--- a/ScriptRuntime.swift
++++ b/ScriptRuntime.swift
+@@ -88,6 +88,12 @@
+            let modified = values.contentModificationDate {
+             fingerprint = "\n\(modified.timeIntervalSinceReferenceDate)\n\(values.fileSize ?? 0)"
+         }
++        var supplied: String?
++        if site.runtime == .javascript, let package = http.pluginPackage {
++            let data = try await package(scriptURL, nil)
++            supplied = String(decoding: data, as: UTF8.self)
++            fingerprint = "\n" + origin.absoluteString + "\n" + PluginChecksum.sha256(data)
++        }
+         let key = PluginChecksum.sha256(Data((scriptURL.absoluteString + "\n" + site.key + "\n" + ext + fingerprint).utf8))
+         if let existing = sessions[key] {
+             recent.removeAll { $0 == key }; recent.append(key)
+@@ -97,13 +103,13 @@
+         // A local file whose fingerprint changed: every site's session for it runs the old code, so close them like
+         // `forget` does. A miss for another site of the same script (one file shared by many sites, each with its
+         // own ext) is not an edit, and keeps theirs running.
+-        if !fingerprint.isEmpty {
++        if scriptURL.isFileURL, !fingerprint.isEmpty {
+             let address = scriptURL.absoluteString
+             if let last = fingerprints[address], last != fingerprint { forget(scriptURL: scriptURL) }
+             fingerprints[address] = fingerprint
+         }
+         let profile = ScriptAssets.profiles.appendingPathComponent(PluginChecksum.sha256(Data((site.key + "\n" + origin.absoluteString).utf8)), isDirectory: true)
+-        let session = try await ScriptSession.start(api: scriptURL.absoluteString, key: site.sourceKey, ext: ext, profile: profile, label: site.key)
++        let session = try await ScriptSession.start(api: scriptURL.absoluteString, key: site.sourceKey, ext: ext, profile: profile, label: site.key, source: supplied)
+         sessions[key] = session
+         scripts[key] = scriptURL.absoluteString
+         recent.append(key)

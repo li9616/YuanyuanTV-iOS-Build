@@ -1,0 +1,97 @@
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_only:
+        description: Build and cache the device and simulator runtimes only
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Test core
+        run: swift test
+      - name: Check out the pinned TVBox runtime
+        run: |
+          xcodebuild -version
+          bash scripts/prepare-tvbox.sh sources
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: runtime
+        with:
+          key: jvm-ios-v1-${{ hashFiles('scripts/tvbox-revision') }}
+          path: build/tvbox-silicon/build/AppleRuntime
+      - name: Build and check both Java runtimes
+        run: |
+          export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+          test -x "$JAVA_HOME/bin/javac"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          for tool in autoconf make maven cmake pkgconf; do
+            brew list --versions "$tool" >/dev/null || brew install "$tool"
+          done
+          export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
+          bash scripts/prepare-tvbox.sh runtime
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        if: steps.runtime.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.runtime.outputs.cache-primary-key }}
+          path: build/tvbox-silicon/build/AppleRuntime
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        id: media
+        with:
+          key: media-ios-v1-${{ hashFiles('scripts/tvbox-revision') }}
+          path: |
+            build/tvbox-silicon/build/FFmpeg
+            build/tvbox-silicon/build/LibASS
+      - name: Build FFmpeg and libass
+        run: bash scripts/prepare-tvbox.sh media
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        if: steps.media.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.media.outputs.cache-primary-key }}
+          path: |
+            build/tvbox-silicon/build/FFmpeg
+            build/tvbox-silicon/build/LibASS
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: mpv-ios-v1-${{ hashFiles('scripts/tvbox-revision', 'scripts/prepare-tvbox.sh', 'scripts/prepare-mpv.sh', 'scripts/mpv-frame.patch') }}
+          path: build/tvbox-silicon/build/MPV
+      - name: Prepare mpv for iPhone and Simulator
+        run: bash scripts/prepare-mpv.sh
+      - name: Build for iOS Simulator
+        if: ${{ !inputs.runtime_only }}
+        run: bash scripts/build-simulator.sh
+      - name: Test plugins and both playback engines on the simulator
+        if: ${{ !inputs.runtime_only }}
+        timeout-minutes: 35
+        run: bash Tests/Playback/run.sh -offlineAudio
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !inputs.runtime_only }}
+        with:
+          name: YuanyuanTV-previews
+          path: build/Previews/*.png
+          retention-days: 7
+      - name: Build unsigned iOS IPA
+        if: ${{ !inputs.runtime_only }}
+        run: |
+          bash scripts/build-ipa.sh
+          cd build
+          shasum -a 256 YuanyuanTV.ipa > YuanyuanTV.ipa.sha256
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !inputs.runtime_only }}
+        with:
+          name: YuanyuanTV-unsigned
+          path: |
+            build/YuanyuanTV.ipa
+            build/YuanyuanTV.ipa.sha256
+          if-no-files-found: error
+          retention-days: 7

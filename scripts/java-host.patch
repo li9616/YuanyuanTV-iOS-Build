@@ -1,0 +1,705 @@
+--- a/NativeProbe.java
++++ b/NativeProbe.java
+@@ -203,10 +203,18 @@
+         var fty = guards.get("ftyguard_v8.so");
+         if (fty == null) fty = guards.get("ftyguard-v8.so");
+         if (fty == null) return initializeStandard(input, jar, cache, bridge, accounts);
+-        File library = fty.toFile();
++        var runtime = openFty(jar, fty.toFile(), session, new File(input.optString("profile", new File(cache, "profile").getPath())));
++        return createFtySession(runtime, input, bridge, accounts, cache);
++    }
++
++    record FtyRuntime(Object loader, java.net.URLClassLoader jarLoader) {}
++
++    static FtyRuntime openFty(File jar, File library, File session, File profile) throws Exception {
+         File root = new File(session, "guest"); root.mkdirs();
+         AndroidEmulator emulator = HeadlessAndroidEmulator.start(root);
+-        {
++        NativeCalls.emulator = emulator;
++        var jarLoader = new java.net.URLClassLoader(new java.net.URL[]{jar.toURI().toURL()}, NativeProbe.class.getClassLoader());
++        try {
+             emulator.setTimeout(10_000_000L);
+             emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
+             VM vm = emulator.createDalvikVM();
+@@ -217,8 +225,7 @@
+                 catch (ClassNotFoundException missing) { return dalvik.system.DexClassLoader.pluginClass(name); }
+             }));
+             vm.setJni(new NativeProbe());
+-            var jarLoader = new java.net.URLClassLoader(new java.net.URL[]{ jar.toURI().toURL() }, NativeProbe.class.getClassLoader());
+-            var context = new android.app.Application(new File(input.optString("profile", new File(cache, "profile").getPath())), jarLoader);
++            var context = new android.app.Application(profile, jarLoader);
+             com.github.catvod.spider.Init.application = context;
+             vm.setVerbose(Boolean.getBoolean("tvbox.traceJNI"));
+             new AndroidModule(emulator, vm).register(emulator.getMemory());
+@@ -226,7 +233,7 @@
+             module.callJNI_OnLoad(emulator);
+             System.out.println("JNI_ONLOAD_OK");
+             DvmClass nativeClass = vm.resolveClass("com/github/catvod/spider/DexNative");
+-            NativeCalls.emulator = emulator; NativeCalls.vm = vm; NativeCalls.nativeClass = nativeClass;
++            NativeCalls.vm = vm; NativeCalls.nativeClass = nativeClass;
+             DvmObject<?> value = nativeClass.callStaticJniMethodObject(emulator,
+                 "native_ting_md5(Ljava/lang/String;)Ljava/lang/String;", new StringObject(vm, "tvbox-runtime-probe"));
+             System.out.println("NATIVE_RESULT=" + (value == null ? "null" : value.getValue()));
+@@ -234,20 +241,35 @@
+                 com.github.unidbg.linux.android.dvm.jni.ProxyDvmObject.createObject(vm, context));
+             System.out.println("LOADER_RESULT=" + (loader == null ? "null" : loader.getValue()));
+             if(loader == null) throw new IllegalStateException("Plugin loader failed");
+-            String spiderName = "com.github.catvod.spider." + input.getString("api").replace("csp_", "");
+-            Object spider = com.github.catvod.spider.DexNative.getSpider(loader.getValue(), spiderName);
+-            if(spider == null) throw spiderFailed(spiderName, loader.getValue() instanceof ClassLoader own ? own : dalvik.system.DexClassLoader.current);
+-            System.out.println("SPIDER=" + spider.getClass().getName());
+-            com.github.catvod.crawler.Spider actual = (com.github.catvod.crawler.Spider)spider;
+-            actual.siteKey = input.optString("key");
+-            // FTY keeps Baidu/Aliyun sign-ins in its own encrypted files; exchange them with the app's.
+-            bridge.syncFtyAccounts(accounts, context.getFilesDir().toPath(), cache.toPath());
++            return new FtyRuntime(loader.getValue(), jarLoader);
++        } catch (Throwable failure) {
++            try { NativeCalls.close(); } catch (Exception error) { failure.addSuppressed(error); }
++            try { jarLoader.close(); } catch (Exception error) { failure.addSuppressed(error); }
++            throw failure;
++        }
++    }
++
++    static PluginSession createFtySession(FtyRuntime runtime, org.json.JSONObject input, CloudDriveBridge bridge,
++                                           org.json.JSONObject accounts, File cache) throws Exception {
++        var context = new android.app.Application(new File(input.optString("profile", new File(cache, "profile").getPath())), runtime.jarLoader());
++        String spiderName = "com.github.catvod.spider." + input.getString("api").replace("csp_", "");
++        Object spider = com.github.catvod.spider.DexNative.getSpider(runtime.loader(), spiderName);
++        if(spider == null) throw spiderFailed(spiderName, runtime.loader() instanceof ClassLoader own ? own : dalvik.system.DexClassLoader.current);
++        System.out.println("SPIDER=" + spider.getClass().getName());
++        com.github.catvod.crawler.Spider actual = (com.github.catvod.crawler.Spider)spider;
++        actual.siteKey = input.optString("key");
++        // FTY keeps Baidu/Aliyun sign-ins in its own encrypted files; exchange them with the app's.
++        bridge.syncFtyAccounts(accounts, context.getFilesDir().toPath(), cache.toPath());
++        HttpDiagnostics.beginInitialization(OpeningGate.cancelled(input));
++        try {
++            HttpDiagnostics.checkpoint();
+             actual.init(context, input.optString("ext"));
+-            bridge.restoreFtyQuarkAccount(accounts, actual.getClass());
+-            bridge.setDriveProxy(dalvik.system.DexClassLoader.current);
+-            bridge.setProxy(params -> com.github.catvod.spider.DexNative.proxyInvoke(loader.getValue(), params));
+-            return new PluginSession(actual, null, bridge);
+-        }
++            HttpDiagnostics.checkpoint();
++        } finally { HttpDiagnostics.endRequest(); }
++        bridge.restoreFtyQuarkAccount(accounts, actual.getClass());
++        bridge.setDriveProxy(dalvik.system.DexClassLoader.current);
++        bridge.setProxy(params -> com.github.catvod.spider.DexNative.proxyInvoke(runtime.loader(), params));
++        return new PluginSession(actual, null, bridge);
+     }
+
+     /** Ordinary CatVod archives do not require the FTY-specific native loader. */
+--- a/SharedPluginRuntime.java
++++ b/SharedPluginRuntime.java
+@@ -12,16 +12,24 @@
+  * class loader per archive, so the static host state below belongs to this archive alone.
+  */
+ public final class SharedPluginRuntime {
++    // Keep a full search pass resident without increasing the limit for other archives.
+     private static final int SOURCE_LIMIT = 24;
+     private record Source(PluginSession session, CloudDriveBridge bridge, Path cache, OpeningGate requests) {}
+     private final NativeProbe.StandardRuntime runtime;
++    private final NativeProbe.FtyRuntime fty;
+     private final LinkedHashMap<String, Source> sources = new LinkedHashMap<>(16, 0.75f, true);
+     /** Requests in flight per source; a busy source is never evicted. Guarded by this. */
+     private final java.util.HashMap<String, Integer> busy = new java.util.HashMap<>();
++    // A long search must not discard the open detail before the viewer picks an episode.
++    private String lastDetail;
+     /** Spider init stays one at a time, but never under this runtime's lock. */
+     private final OpeningGate opening = new OpeningGate();
+-
+-    private SharedPluginRuntime(NativeProbe.StandardRuntime runtime) { this.runtime = runtime; }
++    private final java.util.concurrent.atomic.AtomicBoolean playbackPrepared = new java.util.concurrent.atomic.AtomicBoolean();
++
++    private SharedPluginRuntime(NativeProbe.StandardRuntime runtime, NativeProbe.FtyRuntime fty) {
++        this.runtime = runtime;
++        this.fty = fty;
++    }
+
+     public static SharedPluginRuntime open(JSONObject input) throws Exception {
+         File jar = new File(input.getString("jar"));
+@@ -36,9 +44,13 @@
+         var guards = NativeLibraries.prepareGuards(jar, cache.toPath().resolve("guards"));
+         if (!guards.isEmpty()) System.err.println("ANDROID_GUARDS " + guards.keySet());
+         long start = System.nanoTime();
+-        var runtime = NativeProbe.openStandard(jar, cache, new File(cache, "profile"));
++        var library = guards.getOrDefault("ftyguard_v8.so", guards.get("ftyguard-v8.so"));
++        File profile = library == null ? new File(cache, "profile") : new File(input.optString("guardProfile", new File(cache, "profile").getPath()));
++        if (input.has("subscription")) HostDatabase.subscription = input.getString("subscription");
++        var runtime = library == null ? NativeProbe.openStandard(jar, cache, profile) : null;
++        var fty = library == null ? null : NativeProbe.openFty(jar, library.toFile(), cache, profile);
+         System.err.printf("PLUGIN_RUNTIME_READY %.3fs %s%n", (System.nanoTime() - start) / 1e9, HeapBudget.describe());
+-        return new SharedPluginRuntime(runtime);
++        return new SharedPluginRuntime(runtime, fty);
+     }
+
+     /**
+@@ -92,7 +104,15 @@
+                 }
+                 try {
+                     source.bridge().activate();
+-                    try { return source.session().request(input.getJSONObject("params")); }
++                    try {
++                        var params = input.getJSONObject("params");
++                        String result = source.session().request(params);
++                        if (params.has("ids")) {
++                            synchronized (this) { lastDetail = id; }
++                            if (fty != null) preparePlayback();
++                        }
++                        return result;
++                    }
+                     catch (HttpDiagnostics.SignedIn signedIn) {
+                         // The plugin's own sign-in completed; a fresh spider reads the saved account.
+                         if (attempt > 1) throw signedIn;
+@@ -112,6 +132,21 @@
+                 synchronized (this) { busy.computeIfPresent(id, (key, count) -> count > 1 ? count - 1 : null); }
+             }
+         }
++    }
++
++    // Convert the drive proxy once while the viewer picks an episode. Never initialize or invoke it here.
++    private void preparePlayback() {
++        if (!playbackPrepared.compareAndSet(false, true)) return;
++        ClassLoader loader = dalvik.system.DexClassLoader.current;
++        if (loader == null) return;
++        Thread task = new Thread(() -> {
++            try { Class.forName("com.github.catvod.spider.ProxyOrigin", false, loader); }
++            catch (ClassNotFoundException | LinkageError | RuntimeException unavailable) {
++                // A source without this class can still play through its usual path.
++            }
++        }, "prepare-playback");
++        task.setDaemon(true);
++        task.start();
+     }
+
+     /** Guarded by this. */
+@@ -132,7 +167,12 @@
+             }
+             input.put("ext", bridge.extension(input.optString("ext"), accounts));
+             long start = System.nanoTime();
+-            var session = NativeProbe.createStandardSession(runtime, input, bridge, accounts);
++            bridge.activate();
++            PluginSession session;
++            try {
++                session = fty == null ? NativeProbe.createStandardSession(runtime, input, bridge, accounts)
++                    : NativeProbe.createFtySession(fty, input, bridge, accounts, cache.toFile());
++            } finally { CloudDriveBridge.deactivate(); }
+             System.err.printf("PLUGIN_SOURCE_READY %s %.3fs %s%n", input.optString("key"), (System.nanoTime() - start) / 1e9, HeapBudget.describe());
+             return new Source(session, bridge, cache, new OpeningGate(true));
+         } catch (Throwable failure) {
+@@ -144,10 +184,10 @@
+     /** Guarded by this. */
+     private void evict() {
+         var iterator = sources.entrySet().iterator();
+-        while (sources.size() > SOURCE_LIMIT && iterator.hasNext()) {
++        while (sources.size() > (fty == null ? SOURCE_LIMIT : 32) && iterator.hasNext()) {
+             var entry = iterator.next();
+             Source oldest = entry.getValue();
+-            if (busy.containsKey(entry.getKey()) || streaming(oldest.cache())) continue;
++            if (entry.getKey().equals(lastDetail) || busy.containsKey(entry.getKey()) || streaming(oldest.cache())) continue;
+             iterator.remove();
+             try { oldest.session().closeSource(); } catch (Exception error) { error.printStackTrace(System.err); }
+         }
+@@ -157,14 +197,14 @@
+     public synchronized int trim() { return release(true); }
+
+     /** The drive file's CDN request; the probe runs outside this lock, it can take seconds. */
+-    public String directMedia(String address) throws Exception {
++    public String directMedia(String address, boolean opening) throws Exception {
+         CloudDriveBridge owner = null;
+         synchronized (this) {
+             for (Source source : sources.values()) {
+-                if (source.bridge().recoverProxy(address) != null) { owner = source.bridge(); break; }
+-            }
+-        }
+-        return owner == null ? null : owner.directMedia(address);
++                if (source.bridge().ownedURI(address) != null) { owner = source.bridge(); break; }
++            }
++        }
++        return owner == null ? null : owner.directMedia(address, opening);
+     }
+
+     public synchronized String recoverProxy(String address) throws Exception {
+@@ -223,7 +263,11 @@
+         try { android.os.Looper.shutdown(); } catch (Exception error) { failure = error; }
+         try { AndroidNativeRuntime.close(); } catch (Exception error) { failure = error; }
+         try { CloudDriveBridge.closeStandardPort(); } catch (Exception error) { failure = error; }
+-        try { runtime.loader().close(); } catch (Exception error) { failure = error; }
++        if (fty != null) {
++            try { NativeCalls.close(); } catch (Exception error) { failure = error; }
++            try { if (fty.loader() instanceof java.net.URLClassLoader loader) loader.close(); } catch (Exception error) { failure = error; }
++        }
++        try { (fty == null ? runtime.loader() : fty.jarLoader()).close(); } catch (Exception error) { failure = error; }
+         if (failure != null) throw failure;
+     }
+ }
+--- a/InProcessHost.java
++++ b/InProcessHost.java
+@@ -12,7 +12,7 @@
+  * one request at a time (its spider keeps detail state for playback). Host classes are isolated
+  * per runtime.
+  * Sources that share a plugin archive share one runtime (one Init and native guard load), as on
+- * Android. FTY-guarded archives use their own loader protocol and keep one runtime per source.
++ * Android. FTY keeps its own loader protocol and creates a separate spider for each source.
+  */
+ public final class InProcessHost {
+     private static final LinkedHashMap<String, Runtime> runtimes = new LinkedHashMap<>(4, 0.75f, true);
+@@ -67,10 +67,7 @@
+     }
+
+     private static boolean shareable(JSONObject input) {
+-        if (input.optString("runtime").isEmpty() || input.optString("runtimeCache").isEmpty()) return false;
+-        try (var zip = new java.util.zip.ZipFile(input.optString("jar"))) {
+-            return zip.getEntry("assets/ftyguard_v8.so") == null && zip.getEntry("assets/ftyguard-v8.so") == null;
+-        } catch (java.io.IOException unreadable) { return false; }
++        return !input.optString("runtime").isEmpty() && !input.optString("runtimeCache").isEmpty();
+     }
+
+     /**
+@@ -84,7 +81,7 @@
+         try {
+             JSONObject input = new JSONObject(inputText);
+             if ("recoverProxy".equals(input.optString("command"))) return recoverProxy(input.getString("url"));
+-            if ("directMedia".equals(input.optString("command"))) return directMedia(input.getString("url"));
++            if ("directMedia".equals(input.optString("command"))) return directMedia(input.getString("url"), input.optBoolean("opening"));
+             if ("trim".equals(input.optString("command"))) { ConvertAhead.release(); return new JSONObject().put("result", trim("memory pressure", true)).toString(); }
+             if ("cancel".equals(input.optString("command"))) return cancel(input.optString("request"));
+             // Background work: it yields to every plugin request (see ConvertAhead).
+@@ -173,13 +170,13 @@
+     }
+
+     /** {@code {"command":"directMedia","url":…}}: the CDN request behind a cloud-drive proxy address. */
+-    private static String directMedia(String address) throws Exception {
++    private static String directMedia(String address, boolean opening) throws Exception {
+         gate.readLock().lock();
+         try {
+             java.util.List<Object> hosts;
+             synchronized (InProcessHost.class) { hosts = runtimes.values().stream().map(Runtime::host).toList(); }
+             for (Object host : hosts) {
+-                Object media = host.getClass().getMethod("directMedia", String.class).invoke(host, address);
++                Object media = host.getClass().getMethod("directMedia", String.class, boolean.class).invoke(host, address, opening);
+                 if (media != null) return new JSONObject().put("result", new JSONObject((String) media)).toString();
+             }
+             return new JSONObject().put("result", JSONObject.NULL).toString();
+--- a/PluginSession.java
++++ b/PluginSession.java
+@@ -26,8 +26,8 @@
+         return bridge == null ? null : bridge.recoverProxy(address);
+     }
+
+-    public String directMedia(String address) throws Exception {
+-        return bridge == null ? null : bridge.directMedia(address);
++    public String directMedia(String address, boolean opening) throws Exception {
++        return bridge == null ? null : bridge.directMedia(address, opening);
+     }
+
+     /**
+@@ -68,7 +68,10 @@
+                 detailID = required;
+                 detailVideoID = videoID(detail);
+             }
+-            Operation play = () -> spider.playerContent(params.optString("flag"), params.getString("play"), new java.util.ArrayList<>());
++            var flags = new java.util.ArrayList<String>();
++            var configured = new org.json.JSONArray(params.optString("_flags", "[]"));
++            for (int i = 0; i < configured.length(); i++) flags.add(configured.getString(i));
++            Operation play = () -> spider.playerContent(params.optString("flag"), params.getString("play"), flags);
+             String result = content(play, false);
+             // The plugin has no sign-in for this line's drive: it signs in itself (the app shows its code), then the line is asked again.
+             String drive = bridge == null ? null : OwnDriveSignIn.missingDrive(result);
+@@ -82,7 +85,13 @@
+             detailVideoID = videoID(result);
+             return result;
+         }
+-        if (params.has("wd")) return content(() -> spider.searchContent(params.getString("wd"), false, params.optString("pg", "1")), true);
++        if (params.has("wd")) {
++            String query = params.getString("wd"), page = params.optString("pg", "1");
++            // Android TV uses the unpaged overload first. Some plugins only implement the paged one.
++            if ("1".equals(page) && spider.getClass().getMethod("searchContent", String.class, boolean.class).getDeclaringClass() != Spider.class)
++                return content(() -> spider.searchContent(query, false), true);
++            return content(() -> spider.searchContent(query, false, page), true);
++        }
+         if (params.has("t")) return content(() -> spider.categoryContent(params.getString("t"), params.optString("pg", "1"), true, extend(params)), true);
+         JSONObject home = new JSONObject(content(() -> spider.homeContent(true), true, false));
+         // Recommendations are optional, and TVBox ignores anything that isn't an object: the aowu
+--- a/CloudDriveBridge.java
++++ b/CloudDriveBridge.java
+@@ -28,7 +28,7 @@
+         return local != null ? local : current;
+     }
+     private volatile HttpServer server;
+-    private boolean closed;
++    private volatile boolean closed;
+     private final Set<Integer> ports = ConcurrentHashMap.newKeySet();
+     private ExecutorService workers = newWorkers();
+     private static ExecutorService newWorkers() {
+@@ -42,9 +42,18 @@
+
+     public CloudDriveBridge(Path cache) throws IOException {
+         activity = cache.resolve("proxy-active");
+-        server = listen(0);
+         current = this;
+         startStandardPort();
++    }
++
++    // Browsing and searching a site need no private HTTP threads until it actually publishes a URL.
++    private synchronized int port() {
++        if (closed) throw new IllegalStateException("Plugin proxy was closed");
++        if (server == null) {
++            try { server = listen(0); }
++            catch (IOException error) { throw new UncheckedIOException(error); }
++        }
++        return server.getAddress().getPort();
+     }
+
+     private HttpServer listen(int port) throws IOException {
+@@ -64,14 +73,19 @@
+      */
+     public static synchronized void openToNetwork(boolean open) {
+         CloudDriveBridge bridge = current;
+-        if (network != null && (!open || bridge == null || network.getAddress().getPort() != bridge.server.getAddress().getPort())) {
++        int port = -1;
++        if (open && bridge != null) {
++            try { port = bridge.port(); }
++            catch (UncheckedIOException | IllegalStateException unavailable) { /* Close the previous listener below. */ }
++        }
++        if (network != null && network.getAddress().getPort() != port) {
+             network.stop(0); network = null;
+         }
+-        if (!open || bridge == null || network != null) return;
++        if (port < 0 || network != null) return;
+         byte[] address = android.net.wifi.WifiInfo.lanAddress();
+         if (address == null || address[0] == 127) return;
+         try {
+-            HttpServer listener = HttpServer.create(new InetSocketAddress(java.net.InetAddress.getByAddress(address), bridge.server.getAddress().getPort()), 16);
++            HttpServer listener = HttpServer.create(new InetSocketAddress(java.net.InetAddress.getByAddress(address), port), 16);
+             listener.setExecutor(bridge.workers);
+             listener.createContext("/", bridge::serve);
+             Thread starter = new Thread(listener::start, "tvbox-proxy-network");
+@@ -136,6 +150,7 @@
+     /** Apple can invalidate sockets while the app is suspended without destroying its JVM. */
+     public synchronized void ensureAvailable() throws IOException {
+         if (closed) throw new IOException("Plugin proxy was closed");
++        if (server == null) { server = listen(0); return; }
+         HttpURLConnection probe = null;
+         try {
+             probe = (HttpURLConnection)URI.create(base() + "health").toURL().openConnection(java.net.Proxy.NO_PROXY);
+@@ -153,12 +168,18 @@
+         System.err.println("CLOUD_PROXY_RECOVERED");
+     }
+
+-    public String recoverProxy(String address) throws IOException {
++    URI ownedURI(String address) {
+         final URI uri;
+         try { uri = URI.create(address); } catch (IllegalArgumentException invalid) { return null; }
+         if (!"http".equals(uri.getScheme()) || !"127.0.0.1".equals(uri.getHost())
+                 || !ports.contains(uri.getPort()) || uri.getRawPath() == null
+                 || !uri.getRawPath().startsWith("/" + capability + "/")) return null;
++        return uri;
++    }
++
++    public String recoverProxy(String address) throws IOException {
++        URI uri = ownedURI(address);
++        if (uri == null) return null;
+         ensureAvailable();
+         return base() + uri.getRawPath().substring(capability.length() + 2)
+             + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
+@@ -171,20 +192,29 @@
+      * already cached, a second probe in the middle of the file forces a fresh request. A proxy
+      * that does not answer with a byte range (a playlist, a page) is left alone at once.
+      */
+-    public String directMedia(String address) throws Exception {
+-        String local = recoverProxy(address);
++    private static final java.util.concurrent.atomic.AtomicBoolean probing = new java.util.concurrent.atomic.AtomicBoolean();
++
++    public String directMedia(String address, boolean opening) throws Exception {
++        // The player has just recovered its listener. Only a later link renewal needs to reopen it.
++        if (opening && ownedURI(address) == null) return null;
++        String local = opening ? address : recoverProxy(address);
+         if (local == null) return null;
+         String path = URI.create(local).getRawPath();
+         if (!path.contains("/drive/") && !path.endsWith("/media")) return null;
+-        synchronized (CloudDriveBridge.class) {
++        // The original proxy already plays the stream. An optional CDN probe must not block a new episode.
++        if (!probing.compareAndSet(false, true)) return null;
++        try {
+             try {
+                 long total = -1;
+-                for (int probe = 0; probe < 2; probe++) {
++                for (int probe = 0; probe < (opening ? 1 : 2); probe++) {
+                     HttpDiagnostics.captureMedia(true);
+                     long first = probe == 0 || total < 4 ? 0 : total / 2;
+                     HttpURLConnection connection = (HttpURLConnection)URI.create(local).toURL().openConnection(java.net.Proxy.NO_PROXY);
+                     try {
+-                        connection.setConnectTimeout(5000); connection.setReadTimeout(20000); connection.setUseCaches(false);
++                        connection.setConnectTimeout(opening ? 350 : 1500);
++                        connection.setReadTimeout(opening ? 1200 : 3000);
++                        connection.setInstanceFollowRedirects(false);
++                        connection.setUseCaches(false);
+                         connection.setRequestProperty("Range", "bytes=" + first + "-" + (first + 1));
+                         int status = connection.getResponseCode();
+                         String range = connection.getHeaderField("Content-Range");
+@@ -194,10 +224,15 @@
+                             System.err.println("CLOUD_DIRECT_MEDIA not a ranged file status=" + status);
+                             return null;
+                         }
+-                        try (InputStream body = connection.getInputStream()) { body.readNBytes(2); }
++                        try (InputStream body = connection.getInputStream()) {
++                            // A proxy can hold its first bytes long after it has supplied the matching CDN request.
++                            var captured = HttpDiagnostics.capturedMedia();
++                            if (!opening || captured == null || captured.length != total) body.readNBytes(2);
++                        }
+                     } finally { connection.disconnect(); }
+                     // The plugin may still be finishing the upstream request when our two bytes arrive.
+-                    for (int wait = 0; wait < 50 && HttpDiagnostics.capturedMedia() == null; wait++) Thread.sleep(100);
++                    for (int wait = 0; wait < (opening ? 1 : 5) && HttpDiagnostics.capturedMedia() == null; wait++)
++                        Thread.sleep(opening ? 40 : 100);
+                     HttpDiagnostics.MediaRequest media = HttpDiagnostics.capturedMedia();
+                     if (media != null && (total < 0 || media.length == total)) {
+                         System.err.println("CLOUD_DIRECT_MEDIA length=" + media.length + " probe=" + probe);
+@@ -206,8 +241,11 @@
+                 }
+                 System.err.println("CLOUD_DIRECT_MEDIA unavailable");
+                 return null;
++            } catch (java.net.SocketTimeoutException slow) {
++                if (!opening) throw slow;
++                return null;
+             } finally { HttpDiagnostics.captureMedia(false); }
+-        }
++        } finally { probing.set(false); }
+     }
+
+     /** Hands a media or drive request to the plugin's proxy and streams its answer back. */
+@@ -331,7 +369,11 @@
+     }
+
+     /** The port of the TVBox-style {@code /proxy} server (9978 unless taken), or -1 when none could be opened. */
+-    public static synchronized int standardPort() { return standard == null ? -1 : standard.getAddress().getPort(); }
++    public static synchronized int standardPort() {
++        // Plugin Init can ask for this before the first source constructs its bridge.
++        startStandardPort();
++        return standard == null ? -1 : standard.getAddress().getPort();
++    }
+
+     /** Whether something already answers on a loopback port: a connect that succeeds means taken. */
+     private static boolean occupied(int port) {
+@@ -397,7 +439,7 @@
+         if (lastTouch != 0 && now - lastTouch < 1_000_000_000L) return;
+         try { Files.writeString(activity, "active"); lastTouch = now; } catch (IOException ignored) { }
+     }
+-    private String base() { return "http://127.0.0.1:" + server.getAddress().getPort() + "/" + capability + "/"; }
++    private String base() { return "http://127.0.0.1:" + port() + "/" + capability + "/"; }
+     public static String getUrl() {
+         CloudDriveBridge bridge = bridge();
+         if (bridge == null) throw new IllegalStateException("Plugin proxy is not initialized");
+@@ -828,7 +870,7 @@
+         return address;
+     }
+     public String playback(String text) throws Exception {
+-        ensureAvailable();
++        if (server != null || closed) ensureAvailable();
+         JSONObject result = new JSONObject(text);
+         Object value = result.opt("url");
+         if (value instanceof String address) result.put("url", rewriteAddress(address));
+@@ -841,5 +883,5 @@
+     public void activate() { current = this; active.set(this); }
+     public static void deactivate() { active.remove(); }
+     public static void closeCurrent() { if (current != null) current.close(); }
+-    @Override public synchronized void close() { closed = true; server.stop(0); workers.shutdownNow(); if (current == this) current = null; }
++    @Override public synchronized void close() { closed = true; if (server != null) server.stop(0); workers.shutdownNow(); if (current == this) current = null; }
+ }
+--- a/UnSSATransformer.java
++++ b/UnSSATransformer.java
+@@ -396,8 +396,9 @@
+
+         protected Set<LiveV> markUsed() {
+             Set<LiveV> used = new HashSet<>(aValues.size() / 2);
+-            Queue<LiveV> q = new UniqueQueue<>();
+-            q.addAll(aValues);
++            // A parent is queued only once, when it first becomes live.
++            Queue<LiveV> q = new java.util.ArrayDeque<>();
++            for (LiveV v : aValues) if (v.used) q.add(v);
+
+             while (!q.isEmpty()) {
+                 LiveV v = q.poll();
+--- a/DexClassLoader.java
++++ b/DexClassLoader.java
+@@ -94,7 +94,7 @@
+         }
+     }
+     private tvbox.runtime.LazyDexArchive lazy;
+-    private final java.util.Map<String, Path> preparedClasses = new java.util.HashMap<>();
++    private final java.util.Map<String, Path> preparedEntries = new java.util.concurrent.ConcurrentHashMap<>();
+     private final Path archive;
+     private tvbox.runtime.DanglingTypes dangling;
+     public DexClassLoader(String path, String optimizedDirectory, String librarySearchPath, ClassLoader parent) throws Exception {
+@@ -131,28 +131,48 @@
+     }
+     /** A class the plugin's own archive defines: never a placeholder, never the parent's. */
+     protected Class<?> findOwnClass(String name) throws ClassNotFoundException { return findPluginClass(name); }
++    // A URL per generated JAR makes a single missing resource open and retain every converted class.
++    private URL preparedResource(String name) {
++        Path path = preparedEntries.get(name);
++        if (path == null) return null;
++        try {
++            String entry = new java.net.URI(null, null, "/" + name, null).getRawPath();
++            return new URL("jar:" + path.toUri() + "!" + entry);
++        } catch (java.net.MalformedURLException | java.net.URISyntaxException invalid) { return null; }
++    }
++
++    @Override public URL findResource(String name) {
++        URL original = super.findResource(name);
++        return original != null ? original : preparedResource(name);
++    }
++
++    @Override public java.util.Enumeration<URL> findResources(String name) throws java.io.IOException {
++        var original = super.findResources(name);
++        URL prepared = preparedResource(name);
++        if (prepared == null) return original;
++        var matches = java.util.Collections.list(original);
++        matches.add(prepared);
++        return java.util.Collections.enumeration(matches);
++    }
++
+     private Class<?> findPluginClass(String name) throws ClassNotFoundException {
+-        // URLClassLoader otherwise scans every previously converted class JAR on
+-        // each miss. For N lazy classes that is quadratic archive lookup work.
+-        Path prepared = preparedClasses.get(name);
++        String resource = name.replace('.', '/') + ".class";
++        Path prepared = preparedEntries.get(resource);
+         if (prepared == null && (lazy == null || !lazy.contains(name))) return super.findClass(name);
+         try {
+             if (prepared == null) {
+                 prepared = lazy.prepare(name);
+-                // Keep URL resource lookup behavior, but index all emitted helper
+-                // classes so defining them does not scan the growing URL list.
+-                addURL(prepared.toUri().toURL());
++                // Include generated helpers in the same index used for class and resource lookup.
+                 try (var archive = new JarFile(prepared.toFile())) {
+                     var entries = archive.entries();
+                     while (entries.hasMoreElements()) {
+-                        String entry = entries.nextElement().getName();
+-                        if (entry.endsWith(".class")) preparedClasses.put(entry.substring(0, entry.length() - 6).replace('/', '.'), prepared);
++                        preparedEntries.put(entries.nextElement().getName(), prepared);
+                     }
+                 }
+             }
+             byte[] bytes;
+             try (var archive = new JarFile(prepared.toFile())) {
+-                var entry = archive.getJarEntry(name.replace('.', '/') + ".class");
++                var entry = archive.getJarEntry(resource);
+                 if (entry == null) throw new ClassNotFoundException(name);
+                 try (var input = archive.getInputStream(entry)) { bytes = input.readAllBytes(); }
+             }
+--- a/LazyDexArchive.java
++++ b/LazyDexArchive.java
+@@ -11,9 +11,8 @@
+
+ /** Converts only classes actually requested, preserving the full type hierarchy. */
+ public final class LazyDexArchive {
+-    private record Header(int access, String name, String parent, String[] interfaces) {}
+     private final BaseDexFileReader reader;
+-    private final List<Header> headers = new ArrayList<>();
++    private final Map<String,String> parents = new HashMap<>();
+     private final Map<String,Integer> indexes = new HashMap<>();
+     /**
+      * dex2jar writes a '-' in a class name as '_' (LambadaNameSafeClassAdapter), in the class and in every
+@@ -48,7 +47,8 @@
+         }
+         reader.accept(new DexFileVisitor() {
+             @Override public DexClassVisitor visit(int access, String name, String parent, String[] interfaces) {
+-                headers.add(new Header(access,name,parent,interfaces));
++                // Frame computation needs the hierarchy, not every class header on each conversion.
++                if (parent != null) parents.put(name.substring(1, name.length() - 1), parent.substring(1, parent.length() - 1));
+                 return null; // Index only; skip every method body.
+             }
+         }, DexFileReader.SKIP_CODE | DexFileReader.SKIP_DEBUG | DexFileReader.SKIP_ANNOTATION);
+@@ -252,7 +252,6 @@
+     private Path prepareOnce(String requested) throws Exception {
+         String descriptor = descriptor(requested.replace('.','/'));
+         if(descriptor==null) throw new ClassNotFoundException(requested);
+-        Integer index = indexes.get(descriptor);
+         String internal = descriptor.substring(1, descriptor.length()-1);
+         String name = internal.replace('-','_').replace('/','.'); // as dex2jar names it
+         String key = classKey(name);
+@@ -286,25 +285,11 @@
+                 PreparationProgress.converting();
+                 long start=System.nanoTime();
+                 System.err.println("DEX_CLASS_BEGIN "+name);
+-                BaseDexFileReader selected = new BaseDexFileReader() {
+-                    public int getDexVersion() { return reader.getDexVersion(); }
+-                    public List<String> getClassNames() { return List.of(descriptor); }
+-                    public void accept(DexFileVisitor visitor) { accept(visitor,0); }
+-                    public void accept(DexFileVisitor visitor,int config) {
+-                        visitor.visitDexFileVersion(getDexVersion());
+-                        for(Header header:headers) {
+-                            if(header.name().equals(descriptor)) continue;
+-                            var c=visitor.visit(header.access(),header.name(),header.parent(),header.interfaces());
+-                            if(c!=null)c.visitEnd();
+-                        }
+-                        reader.accept(visitor,index,config);
+-                    }
+-                    public void accept(DexFileVisitor visitor,int classIndex,int config) { accept(visitor,config); }
+-                };
+                 try {
+                     if (!valid(raw,name)) {
+                         Files.deleteIfExists(raw);
+-                        Dex2jar.from(selected).onlyClass(internal).skipDebug(true).computeFrames(true).to(pending);
++                        Dex2jar.from(reader).onlyClass(internal, indexes, parents)
++                                .skipDebug(true).computeFrames(true).to(pending);
+                         if(!valid(pending,name))throw new java.io.IOException("Conversion produced no class: "+name);
+                         commit(pending,raw);
+                     } else {
+--- a/Dex2jar.java
++++ b/Dex2jar.java
+@@ -48,6 +48,8 @@
+     // Keep hierarchy metadata for frame computation, but emit only the class
+     // requested by the on-device loader. null preserves upstream batch behavior.
+     private String selectedClass;
++    private Map<String, Integer> archiveIndexes;
++    private Map<String, String> archiveParents;
+     private final boolean profileTransforms = Boolean.getBoolean("tvbox.profileConversion");
+     private long markTransform(String stage, long previous, IrMethod method) {
+         if (!profileTransforms) return 0;
+@@ -58,6 +60,12 @@
+     }
+     public Dex2jar onlyClass(String internalName) { selectedClass = internalName; return this; }
+
++    public Dex2jar onlyClass(String name, Map<String, Integer> indexes, Map<String, String> parents) {
++        archiveIndexes = indexes;
++        archiveParents = parents;
++        return onlyClass(name);
++    }
++
+     private Dex2jar(BaseDexFileReader reader) {
+         super();
+         this.reader = reader;
+@@ -87,12 +95,27 @@
+
+         DexFileNode fileNode = new DexFileNode();
+         try {
+-            reader.accept(fileNode, readerConfig | DexFileReader.IGNORE_READ_EXCEPTION);
++            int config = readerConfig | DexFileReader.IGNORE_READ_EXCEPTION;
++            if (archiveIndexes == null) {
++                reader.accept(fileNode, config);
++            } else {
++                String descriptor = "L" + selectedClass + ";";
++                fileNode.visitDexFileVersion(reader.getDexVersion());
++                reader.accept(fileNode, archiveIndexes.get(descriptor), config);
++                // InnerClasses needs the names and access flags declared by the members themselves.
++                var owner = Dex2Asm.collectClzInfo(fileNode).get(descriptor);
++                if (owner != null && owner.inners != null) {
++                    for (var member : owner.inners) {
++                        Integer index = archiveIndexes.get(member.name);
++                        if (index != null && member != owner) reader.accept(fileNode, index, config | DexFileReader.SKIP_CODE);
++                    }
++                }
++            }
+         } catch (Exception ex) {
+             exceptionHandler.handleFileException(ex);
+         }
+
+-        Map<String, String> parentsByName = fileNode.clzs.stream()
++        Map<String, String> parentsByName = archiveParents != null ? archiveParents : fileNode.clzs.stream()
+                 .filter(c -> c.superClass != null)
+                 .collect(Collectors.toMap(
+                         c -> toInternalClassName(c.className),
