@@ -111,6 +111,7 @@ struct FeedSearch: View {
     @State private var results = SearchResults()
     @State private var showFailures = false
     @State private var run: UUID? = UUID()
+    @State private var fullRetryToken: UUID?
 
     var body: some View {
         let done = results.finished.count == sources.count
@@ -155,7 +156,9 @@ struct FeedSearch: View {
                     Button("重试失败站点") {
                         showFailures = false
                         results.retryFailures()
-                        run = UUID()
+                        let token = UUID()
+                        fullRetryToken = token
+                        run = token
                     }.disabled(!done && run != nil)
                     ForEach(results.failures, id: \.station.id) { failure in
                         Text("\(failure.station.name) · \(failure.reason)")
@@ -168,10 +171,12 @@ struct FeedSearch: View {
         .task(id: run) {
             guard let token = run else { return }
             let pending = sources.filter { !results.finished.contains($0.id) }
-            await store.client.search(keyword, in: pending) { source, movies, error in
+            let window: MediaClient.SearchWindow = fullRetryToken == token ? .full : .aggregate
+            await store.client.search(keyword, in: pending, window: window) { source, movies, error in
                 guard run == token, !Task.isCancelled else { return }
                 results.receive(source, movies: movies, error: error)
             }
+            if fullRetryToken == token { fullRetryToken = nil }
         }
     }
 

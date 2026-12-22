@@ -49,7 +49,7 @@ struct SettingsView: View {
             } header: {
                 Text("播放")
             } footer: {
-                Text("自动模式优先使用系统内核，画面解码失败时尝试 mpv。使用隔空播放时请选择系统内核。")
+                Text("自动模式下，网盘点播优先使用 mpv，普通视频、直播和隔空播放优先使用系统内核。手动选择后将固定使用所选内核。")
             }
             Section {
                 Button {

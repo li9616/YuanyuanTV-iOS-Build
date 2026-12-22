@@ -10,10 +10,14 @@
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func startLoading() {
-            guard let url = request.url, url.path.hasSuffix("/movie_hot_gaia/items") else {
+            guard let url = request.url,
+                url.path.hasSuffix("/movie_hot_gaia/items") || url.path.hasSuffix("/tv_hot/items")
+            else {
                 client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
                 return
             }
+            // The first TV page must not have to wait for a hung relay to time out.
+            if url.path.hasSuffix("/tv_hot/items"), url.host != "m.douban.com" { return }
             let response = HTTPURLResponse(
                 url: url, statusCode: 200, httpVersion: nil, headerFields: ["x-yingxia-proxy": "test"])!
             let json = #"{"subject_collection_items":[{"id":"123","title":"Tide","type":"movie"}]}"#
@@ -156,6 +160,7 @@
                 try await checkSearchWindow(client: client, pan: pan)
                 try await checkJarSearch(client: client)
                 try await checkFanHome()
+                try await checkSharedPoster()
                 let proxy = URL(string: "http://127.0.0.1:18746/test/media?do=m3u8&seg=1")!
                 try await checkFrame(TVCore.Channel(name: "Tide", url: proxy), name: "HLS", selected: .now)
                 let countURL = URL(string: "http://127.0.0.1:18746/playlist-count")!
@@ -215,7 +220,7 @@
                 }
                 try await checkPluginPlaylists(presentation)
                 try await checkMissingPicture(presentation)
-                try await checkPictureLoss(sample, presentation)
+                try await checkPictureLoss(presentation)
                 try await checkCompatibility(sample, presentation)
                 try await checkPlayerScreen(
                     client: client, library: library, sample: sample, presentation: presentation)
@@ -309,13 +314,50 @@
                 let feed = try library.install(document, name: "Test", url: FeedPreset.fan.url)
                 library.allowPlugins(true, for: feed.id)
                 guard let station = library.homeStation else { throw MediaError("missing index") }
-                var home: StationHome?
-                try await client.loadHome(at: station, force: true) { home = $0 }
+                var updates = [StationHome]()
+                try await client.loadHome(at: station, force: true) { updates.append($0) }
+                if key == "fan-first" {
+                    guard updates.first?.page.categories.first?.id == "films",
+                        updates.first?.page.movies.isEmpty == true, updates.first?.category == ""
+                    else { throw MediaError("JAR categories did not precede recommendations") }
+                }
+                let home = updates.last
                 guard home?.page.movies.first?.name == "Tide", home?.page.categories == Category.charts,
                     home?.category == Category.charts[0].id, library.searchSources(for: station).first?.name == "Java"
                 else { throw MediaError("missing fallback chart or original search") }
                 report(stage)
             }
+            stage = "public chart preview and reuse"
+            AnswerCache.shared.remove(MediaClient.movieChartKey)
+            defer { AnswerCache.shared.remove(MediaClient.movieChartKey) }
+            for (preset, api) in [(FeedPreset.wang, "csp_NewDouBanGuard"), (.fish, "csp_PianDan")] {
+                let json = """
+                    {"spider":"./site.jar","sites":[{"key":"Douban","type":3,"api":"\(api)","indexs":1}]}
+                    """
+                let document = try Catalog.subscription(Data(json.utf8), base: preset.url)
+                var library = Library()
+                let feed = try library.install(document, name: preset.name, url: preset.url)
+                library.allowPlugins(true, for: feed.id)
+                guard let station = library.homeStation else { throw MediaError("missing public chart") }
+                var updates = [StationHome]()
+                try await client.loadHome(at: station, force: false) { updates.append($0) }
+                let first = Category.charts[0].id
+                guard updates.map({ $0.page.movies.count }) == (preset == .wang ? [0, 1] : [1]),
+                    updates.allSatisfy({ $0.page.categories == Category.charts && $0.category == first }),
+                    updates.last?.page.movies.first?.name == "Tide"
+                else { throw MediaError("chart preview or cache reuse failed") }
+                updates.removeAll()
+                try await client.loadHome(at: station, force: true, keepingVisible: true) { updates.append($0) }
+                guard updates.count == 1, updates.first?.page.movies.first?.name == "Tide" else {
+                    throw MediaError("refresh replaced the visible grid before completion")
+                }
+            }
+            let started = ContinuousClock.now
+            let rows = try await DoubanCatalog.items(.television, session: session)
+            guard rows.first?.title == "Tide", started.duration(to: .now) < .seconds(4) else {
+                throw MediaError("slow relay blocked the public chart")
+            }
+            report(stage)
         }
 
         private static func driveChannel(_ sample: URL, path: String) throws -> TVCore.Channel {
@@ -427,6 +469,9 @@
 
         private static func checkMissingPicture(_ presentation: Binding<Presentation?>) async throws {
             stage = "missing drive picture"
+            let previous = PlayerEngine.current
+            PlayerEngine.current = .avPlayer
+            defer { PlayerEngine.current = previous }
             let url = URL(string: "http://127.0.0.1:18746/test/drive/delayed.mp4")!
             let channel = TVCore.Channel(name: "Tide", url: url)
             let screen = PlayerScreen(
@@ -480,19 +525,23 @@
             throw MediaError("timeout: \(name)")
         }
 
-        private static func checkPictureLoss(_ sample: URL, _ presentation: Binding<Presentation?>) async throws {
+        private static func checkPictureLoss(_ presentation: Binding<Presentation?>) async throws {
             let previous = PlayerEngine.current
             PlayerEngine.current = .automatic
             defer {
                 presentation.wrappedValue = nil
                 PlayerEngine.current = previous
             }
+            // Exercise native-to-mpv recovery on an ordinary plugin video.
+            let channel = TVCore.Channel(
+                name: "Tide", url: URL(string: "http://127.0.0.1:18746/Tide.mp4")!,
+                headers: ["X-Player": "LocalVideo"])
             var opens = 0
             let screen = PlayerScreen(
-                title: "Tide", lineName: "夸克", queue: ["1"], startIndex: 0, resume: 0,
+                title: "Tide", lineName: "高清", queue: ["1"], startIndex: 0, resume: 0,
                 resolve: { _, _ in
                     opens += 1
-                    return .plugin(try driveChannel(sample, path: "Tide.mp4"))
+                    return .plugin(channel)
                 }, progress: { _, _, _, _ in })
             presentation.wrappedValue = Presentation(screen: screen)
             try await waitForPlayer("native first frame") {
@@ -537,13 +586,21 @@
         }
 
         private static func checkCompatibility(_ sample: URL, _ presentation: Binding<Presentation?>) async throws {
+            stage = "automatic drive engine"
+            guard PlayerEngine.automatic.usesMPV(drive: true, live: false, airPlay: false),
+                !PlayerEngine.automatic.usesMPV(drive: true, live: false, airPlay: true),
+                !PlayerEngine.automatic.usesMPV(drive: true, live: true, airPlay: false),
+                !PlayerEngine.automatic.usesMPV(drive: false, live: false, airPlay: false),
+                !PlayerEngine.avPlayer.usesMPV(drive: true, live: false, airPlay: false),
+                PlayerEngine.mpv.usesMPV(drive: false, live: false, airPlay: false)
+            else { throw MediaError("incorrect player selection") }
             let previous = PlayerEngine.current
-            PlayerEngine.current = .mpv
             defer {
                 presentation.wrappedValue = nil
                 PlayerEngine.current = previous
             }
             for drive in [true, false] {
+                PlayerEngine.current = drive ? .automatic : .mpv
                 let channel: TVCore.Channel
                 if drive {
                     channel = try driveChannel(sample, path: "Tide.mp4")
@@ -552,11 +609,16 @@
                         name: "Tide", url: URL(string: "http://127.0.0.1:18746/live/tide.m3u8")!,
                         headers: ["User-Agent": "LocalVideo"])
                 }
+                var opens = 0
                 let screen = PlayerScreen(
                     title: "Tide", lineName: "mpv", queue: ["1"], startIndex: 0, resume: 0,
-                    resolve: { _, _ in .plugin(channel) }, progress: { _, _, _, _ in })
+                    resolve: { _, _ in
+                        opens += 1
+                        return .plugin(channel)
+                    }, progress: { _, _, _, _ in })
                 presentation.wrappedValue = Presentation(screen: screen)
                 try await waitForPlayer(drive ? "mpv drive frame" : "mpv HLS frame", seconds: 22) {
+                    guard playerSurface == nil else { throw MediaError("unexpected native player before mpv") }
                     guard let mpv = compatibility else { return false }
                     if !mpv.muted && !mpv.hasPicture { throw MediaError("mpv sound before frame") }
                     guard mpv.hasPicture, !mpv.muted, mpv.observedMute == false, mpv.position > 0.15 else {
@@ -566,9 +628,18 @@
                     return true
                 }
                 let previousSession = compatibility
+                if drive {
+                    previousSession?.layer.removeFromSuperlayer()
+                    try await waitForPlayer("automatic drive native recovery", seconds: 20) {
+                        guard opens == 1 else { throw MediaError("drive requested again during recovery") }
+                        return compatibility == nil && previousSession?.muted == true
+                            && playerSurface?.video.isReadyForDisplay == true
+                            && playerSurface?.video.player?.isMuted == false
+                    }
+                }
                 presentation.wrappedValue = nil
                 try await waitForPlayer("mpv session released", seconds: 3) {
-                    previousSession?.muted == true && compatibility == nil
+                    previousSession?.muted == true && compatibility == nil && playerSurface == nil
                 }
             }
 
@@ -869,7 +940,12 @@
                 .environmentObject(store)
             }
             try await capture(playback(), "player-portrait", width: 320, height: 568)
-            try await capture(playback(drive: true), "player-landscape", width: 667, height: 320)
+            do {
+                let previous = PlayerEngine.current
+                PlayerEngine.current = .avPlayer
+                defer { PlayerEngine.current = previous }
+                try await capture(playback(drive: true), "player-landscape", width: 667, height: 320)
+            }
             report(stage)
             stage = "live and settings"
             let unnamed = Line(name: "线路", episodes: [.init(name: "频道", value: "https://video.example/channel")])
@@ -1102,6 +1178,20 @@
             try await client.loadHome(at: station, force: false) { pages.append($0.page) }
             guard pages.count == 1, pages.first?.movies.first?.poster?.lastPathComponent == "cover.jpg" else {
                 throw MediaError("home did not cache the finished posters")
+            }
+            report(stage)
+        }
+
+        private static func checkSharedPoster() async throws {
+            stage = "shared poster cancellation"
+            let url = URL(string: "http://127.0.0.1:18746/shared-cover.jpg?\(UUID())")!
+            let resource = PosterResource(url: url)
+            let leaving = Task { try await PosterLoader.shared.image(resource) }
+            let visible = Task { try await PosterLoader.shared.image(resource) }
+            try await Task.sleep(for: .milliseconds(50))
+            leaving.cancel()
+            guard case .failure = await leaving.result, try await visible.value.size.width > 0 else {
+                throw MediaError("a cancelled poster interrupted another view")
             }
             report(stage)
         }

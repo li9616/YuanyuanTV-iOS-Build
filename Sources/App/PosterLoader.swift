@@ -5,8 +5,14 @@ import TVCore
 
 actor PosterLoader {
     static let shared = PosterLoader()
+
+    private struct Pending {
+        let task: Task<UIImage, Error>
+        var consumers: Set<UUID>
+    }
+
     private let images = NSCache<NSString, UIImage>()
-    private var pending: [String: Task<UIImage, Error>] = [:]
+    private var pending: [String: Pending] = [:]
     private let http: HTTPClient
 
     func cacheSize() -> Int {
@@ -14,7 +20,7 @@ actor PosterLoader {
     }
 
     func clearCache() -> Int {
-        for task in pending.values { task.cancel() }
+        for entry in pending.values { entry.task.cancel() }
         pending.removeAll()
         images.removeAllObjects()
         MediaCache.shared.clear()
@@ -31,18 +37,45 @@ actor PosterLoader {
     }
 
     func image(_ resource: PosterResource) async throws -> UIImage {
+        try Task.checkCancellation()
         let key = resource.cacheKey
         if let image = images.object(forKey: key as NSString) { return image }
-        if let task = pending[key] { return try await task.value }
-        let ticket = MediaCache.shared.ticket()
-        let task = Task { try await fetch(resource, key: key, ticket: ticket) }
-        pending[key] = task
-        defer { if pending[key] == task { pending[key] = nil } }
-        let image = try await task.value
-        if !task.isCancelled, let bitmap = image.cgImage {
-            images.setObject(image, forKey: key as NSString, cost: bitmap.bytesPerRow * bitmap.height)
+        let consumer = UUID()
+        let task: Task<UIImage, Error>
+        if var waiting = pending[key], !waiting.task.isCancelled {
+            waiting.consumers.insert(consumer)
+            task = waiting.task
+            pending[key] = waiting
+        } else {
+            let ticket = MediaCache.shared.ticket()
+            let started = Task { try await fetch(resource, key: key, ticket: ticket) }
+            pending[key] = Pending(task: started, consumers: [consumer])
+            task = started
         }
-        return image
+        defer { release(key: key, consumer: consumer) }
+        return try await withTaskCancellationHandler(
+            operation: {
+                try Task.checkCancellation()
+                let image = try await task.value
+                try Task.checkCancellation()
+                if !task.isCancelled, let bitmap = image.cgImage {
+                    images.setObject(image, forKey: key as NSString, cost: bitmap.bytesPerRow * bitmap.height)
+                }
+                return image
+            },
+            onCancel: {
+                Task { await self.release(key: key, consumer: consumer) }
+            })
+    }
+
+    private func release(key: String, consumer: UUID) {
+        guard var waiting = pending[key], waiting.consumers.remove(consumer) != nil else { return }
+        if waiting.consumers.isEmpty {
+            waiting.task.cancel()
+            pending[key] = nil
+        } else {
+            pending[key] = waiting
+        }
     }
 
     private func fetch(_ resource: PosterResource, key: String, ticket: MediaCache.Ticket) async throws -> UIImage {
@@ -67,9 +100,11 @@ actor PosterLoader {
                 try Task.checkCancellation()
                 guard EmbeddedJarHost.isPluginProxy(url) else { throw error }
                 let recovered = try await EmbeddedJarHost.shared.recoverProxy(url)
+                try Task.checkCancellation()
                 data = try await http.get(recovered, headers: headers, limit: MediaClient.limit).0
             }
         }
+        try Task.checkCancellation()
         guard let image = decode(data) else { throw URLError(.cannotDecodeContentData) }
         if !inline { disk.store(data, for: key, kind: .artwork, ttl: 30 * 86400, ticket: ticket) }
         return image

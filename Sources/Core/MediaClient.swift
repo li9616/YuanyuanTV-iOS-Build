@@ -40,14 +40,20 @@ struct MediaClient: Sendable {
         return try Catalog.subscription(data, base: base)
     }
 
-    func page(at station: Station, for action: Catalog.Action, filters: [String: String] = [:]) async throws -> Page {
+    func page(
+        at station: Station, for action: Catalog.Action, filters: [String: String] = [:],
+        preview: HomeHandler? = nil
+    ) async throws -> Page {
         if let site = station.site {
             if site.plugin != nil {
                 guard station.plugins != nil else { throw MediaError("请先在「设置 → 片源」信任此订阅，才能运行插件。") }
                 #if canImport(TVCore)
                     if site.publicCharts == true {
                         switch action {
-                        case .home where !FeedPreset.fan.matches(station.plugins?.origin):
+                        case .home where station.prefersPublicCharts:
+                            let empty = Page(movies: [], categories: Category.charts, hasMore: false)
+                            await preview?(StationHome(page: empty, category: Category.charts[0].id))
+                            try Task.checkCancellation()
                             do {
                                 return try await chart(.movies, page: 1)
                             } catch {
@@ -61,12 +67,17 @@ struct MediaClient: Sendable {
                         default: break
                         }
                     }
-                    if station.supportsPanSearch, let client = try? station.pluginClient(),
+                    let firstPage: Bool =
+                        switch action {
+                        case .search(_, 1), .category(_, 1): true
+                        default: false
+                        }
+                    if firstPage, station.supportsPanSearch, let client = try? station.pluginClient(),
                         let address = client.site.raw["ext"]?.object?["siteUrl"]?.string,
                         let base = Catalog.webURL(address)
                     {
                         switch action {
-                        case .search(let keyword, 1):
+                        case .search(let keyword, _):
                             do {
                                 let term = NovelScript.simplified.convert(keyword)
                                 let url = try PanSearch.request(term, base: base)
@@ -76,19 +87,19 @@ struct MediaClient: Sendable {
                                 try Task.checkCancellation()
                                 // Nonstandard servers keep the subscription's original spider.
                             }
-                        case .category(let id, 1):
+                        case .category(let id, _):
                             if let folder = try PanSearch.folder(id) { return folder }
                         default: break
                         }
                     }
                     do {
-                        return try await pluginPage(at: station, action: action, filters: filters)
+                        return try await pluginPage(at: station, action: action, filters: filters, preview: preview)
                     } catch {
                         // A background search of every source must never change the active subscription.
                         if case .search = action { throw error }
                         guard let previous = await recover(station, from: error) else { throw error }
                         try Task.checkCancellation()
-                        return try await pluginPage(at: previous, action: action, filters: filters)
+                        return try await pluginPage(at: previous, action: action, filters: filters, preview: preview)
                     }
                 #else
                     throw MediaError("需要使用包含 TVCore 的 iOS 安装包。")
@@ -159,10 +170,11 @@ struct MediaClient: Sendable {
             try await TVCore.HTTPClient(session: Self.session).freshPlugin(at: site.api, progress: progress)
         }
 
-        private func pluginPage(at station: Station, action: Catalog.Action, filters: [String: String]) async throws
-            -> Page
-        {
-            let page = try await station.pluginPage(action, filters: filters)
+        private func pluginPage(
+            at station: Station, action: Catalog.Action, filters: [String: String],
+            preview: HomeHandler?
+        ) async throws -> Page {
+            let page = try await station.pluginPage(action, filters: filters, preview: preview)
             try Task.checkCancellation()
             if let site = station.site, !page.movies.isEmpty || !page.categories.isEmpty {
                 await PluginVersions.shared.confirm(site, version: station.version)
@@ -179,7 +191,9 @@ struct MediaClient: Sendable {
         }
 
         private func chart(_ feed: DoubanCatalog.Feed, page: Int) async throws -> Page {
+            let ticket = MediaCache.shared.ticket()
             let rows = try await DoubanCatalog.items(feed, start: (page - 1) * 30, session: session)
+            try Task.checkCancellation()
             if rows.isEmpty && page == 1 { throw MediaError("暂时无法读取豆瓣片单。") }
             let movies = rows.map { row in
                 Movie(
@@ -187,7 +201,12 @@ struct MediaClient: Sendable {
                     remark: row.rating.map { String(format: "%.1f 分", $0) } ?? row.year.map(String.init) ?? "",
                     summary: row.subtitle, lines: [])
             }
-            return Page(movies: movies, categories: Category.charts, hasMore: rows.count == 30)
+            let list = Page(movies: movies, categories: Category.charts, hasMore: rows.count == 30)
+            if feed == .movies, page == 1 {
+                let home = StationHome(page: list, category: Category.charts[0].id)
+                AnswerCache.shared.store(home, for: Self.movieChartKey, keep: 300, ticket: ticket)
+            }
+            return list
         }
     #endif
 

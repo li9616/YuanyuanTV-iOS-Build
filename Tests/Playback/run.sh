@@ -44,6 +44,8 @@ fi
 grep -q '^live playlist$' "$report"
 grep -q '^chart fallback fan-home$' "$report"
 grep -q '^chart fallback fan-first$' "$report"
+grep -q '^public chart preview and reuse$' "$report"
+grep -q '^shared poster cancellation$' "$report"
 grep -q '^drive compatibility frame$' "$report"
 grep -q '^drive remux handoff$' "$report"
 grep -q '^drive front index received$' "$report"
@@ -52,6 +54,7 @@ grep -q '^drive HEVC frame$' "$report"
 grep -q '^drive HEVC repackaged$' "$report"
 grep -q '^drive resumed with one opening range$' "$report"
 grep -q '^drive missing picture recovered$' "$report"
+grep -q '^automatic drive native recovery$' "$report"
 for step in 'native first frame' 'native seek frame' 'native lost picture muted' 'automatic mpv recovery' \
   'mpv seek frame' 'mpv lost picture muted' 'picture failure stopped' 'mpv drive frame' 'mpv HLS frame'; do
   grep -Fqx "$step" "$report"

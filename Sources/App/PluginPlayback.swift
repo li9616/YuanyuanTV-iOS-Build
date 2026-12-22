@@ -9,6 +9,7 @@ final class PluginPlayback {
     private let resolve: LinkRenewal.Resolve
     private let renewal: LinkRenewal
     private var source: URL
+    private var resolved = false
     private var output: URL
     private var proxy: HLSProxy?
     let isPlaylist: Bool
@@ -89,6 +90,7 @@ final class PluginPlayback {
     func prepare() async throws -> AVPlayerItem {
         defer { if stopped || Task.isCancelled { stop() } }
         try checkActive()
+        if let proxy, proxy.serves(output) { return try makeItem() }
         // The native adapter reuses the opening response. Leave the JVM listener idle until needed.
         if let playlist {
             if let local = try await startPlaylist(playlist.url, headers: playlist.headers) {
@@ -105,7 +107,10 @@ final class PluginPlayback {
         return try makeItem()
     }
 
-    private func resolveSource() async throws {
+    func resolveSource() async throws {
+        defer { if stopped || Task.isCancelled { stop() } }
+        try checkActive()
+        guard !resolved, !isPlaylist else { return }
         let host = EmbeddedJarHost.shared
         source = try await host.recoverProxy(source)
         if CloudFiles.isFile(source) { source = try await CloudFiles.prepare(source) }
@@ -118,6 +123,7 @@ final class PluginPlayback {
             }
         }
         try checkActive()
+        resolved = true
     }
 
     func prepareCompatibility(reusing: Bool) async throws -> CompatibilityPlayer.Input {
@@ -142,6 +148,7 @@ final class PluginPlayback {
             }
         }
         if let playlist, let local = try await startPlaylist(playlist.url, headers: playlist.headers) {
+            output = local
             return .playlist(local)
         }
         if isPlaylist {
@@ -153,7 +160,8 @@ final class PluginPlayback {
         output = source
         let name = await CloudStreams.source(for: source)?.name ?? source.lastPathComponent
         if let bytes = await CloudStreams.remuxSource(for: source) {
-            return .bytes(bytes, name)
+            // The episode owns this cache. A retiring mpv must not clear it under AVPlayer.
+            return .bytes(SharedRemuxSource(bytes), name)
         }
         guard Catalog.webURL(source.absoluteString) != nil else {
             throw MediaError("兼容内核无法读取这条线路，请切换到系统内核。")
@@ -163,6 +171,7 @@ final class PluginPlayback {
             guard let local = try await startPlaylist(source, headers: playbackHeaders) else {
                 throw MediaError("兼容内核无法打开播放列表，请重试或切换线路。")
             }
+            output = local
             await proxy?.renewsLive(with: resolve)
             return .playlist(local)
         }

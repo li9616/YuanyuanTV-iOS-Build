@@ -188,6 +188,22 @@ struct StationPicker: View {
 
 struct SearchView: View {
     @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        let home = store.library.homeStation
+        let station = home ?? store.library.liveStation
+        SearchContent(station: station, sources: station.map { store.library.searchSources(for: $0) } ?? [])
+            .toolbar {
+                if home != nil {
+                    ToolbarItem(placement: .topBarTrailing) { StationPicker().frame(maxWidth: 190) }
+                }
+            }
+    }
+}
+
+private struct SearchContent: View {
+    let station: Station?
+    let sources: [Station]
     @AppStorage(RecentKeywords.key) private var history = RecentKeywords()
     @FocusState private var editing: Bool
     @State private var confirmClear = false
@@ -197,10 +213,8 @@ struct SearchView: View {
     @State private var onlyCurrent = false
 
     var body: some View {
-        let station = store.library.homeStation ?? store.library.liveStation
         VStack(alignment: .leading, spacing: 8) {
             if let station {
-                let sources = store.library.searchSources(for: station)
                 let grouped = !sources.isEmpty && (!onlyCurrent || !station.canSearch)
                 if !station.canSearch && sources.isEmpty {
                     ScrollView {
@@ -255,13 +269,8 @@ struct SearchView: View {
         .cinemaBackground()
         .navigationTitle("搜索")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if store.library.homeStation != nil {
-                ToolbarItem(placement: .topBarTrailing) { StationPicker().frame(maxWidth: 190) }
-            }
-        }
         .onChange(of: text) { if text.isEmpty { keyword = "" } }
-        .onChange(of: store.library.selection) { onlyCurrent = false }
+        .onChange(of: station?.id) { onlyCurrent = false }
         .onDisappear { editing = false }
     }
 
@@ -348,9 +357,10 @@ struct BrowseStation: View {
     @State private var request = UUID()
     @State private var loaded: UUID?
     @State private var forceHome = false
+    @State private var browsingHome = true
 
     private var isHome: Bool {
-        folder == nil && keyword.isEmpty && selected.isEmpty && pageNumber == 1
+        folder == nil && keyword.isEmpty && browsingHome && pageNumber == 1
     }
 
     var body: some View {
@@ -373,8 +383,10 @@ struct BrowseStation: View {
             }
             if keyword.isEmpty, !categories.isEmpty { filters }
             if !movies.isEmpty {
-                MovieGrid(station: station, movies: movies, choose: choose, supplementPosters: !isHome)
-                    .id(selected).id(choices)
+                MovieGrid(
+                    station: station, movies: movies, choose: choose, supplementPosters: !isHome || !selected.isEmpty
+                )
+                .id(selected).id(choices)
             }
             if fetching {
                 if movies.isEmpty {
@@ -406,6 +418,7 @@ struct BrowseStation: View {
     private func reload(refreshHome: Bool = false) {
         pageNumber = 1
         forceHome = refreshHome
+        browsingHome = refreshHome || selected.isEmpty
         if !refreshHome { movies.removeAll() }
         error = nil
         fetching = true
@@ -415,7 +428,7 @@ struct BrowseStation: View {
 
     @ViewBuilder private var filters: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
+            LazyHStack(spacing: 10) {
                 let options = categories == Category.charts ? categories : [Category(id: "", name: "全部")] + categories
                 ForEach(options, id: \.id) { option in
                     Button {
@@ -439,7 +452,7 @@ struct BrowseStation: View {
         }
         if let active = categories.first(where: { $0.id == selected })?.filters, !active.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
+                LazyHStack {
                     ForEach(active, id: \.key) { filter in
                         Menu {
                             ForEach(filter.options, id: \.value) { option in
@@ -465,8 +478,9 @@ struct BrowseStation: View {
         fetching = true
         defer { if token == request { fetching = false } }
         do {
-            if isHome || forceHome {
-                try await store.client.loadHome(at: station, force: forceHome) { result in
+            if isHome {
+                try await store.client.loadHome(at: station, force: forceHome, keepingVisible: !movies.isEmpty) {
+                    result in
                     guard token == request, !Task.isCancelled else { return }
                     categories = result.page.categories
                     selected = result.category

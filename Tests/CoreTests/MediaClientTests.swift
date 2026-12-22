@@ -218,7 +218,42 @@ final class MediaClientTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(280))
         search.cancel()
         await search.value
+        XCTAssertLessThan(start.duration(to: .now) / .seconds(1), 2.0)
         XCTAssertEqual(order, [sources[6].id])
+    }
+
+    func testAggregateSearchAllowsColdStartAndRetryUsesTheFullWindow() {
+        let first = MediaClient.SearchWindow.aggregate
+        let retry = MediaClient.SearchWindow.full
+        XCTAssertEqual(first.limit(for: nil, runtimeReady: false), .seconds(15))
+        XCTAssertEqual(first.limit(for: .jar, runtimeReady: true), .seconds(20))
+        XCTAssertEqual(first.limit(for: .jar, runtimeReady: false), .seconds(30))
+        XCTAssertEqual(retry.limit(for: nil, runtimeReady: false), .seconds(30))
+        XCTAssertEqual(retry.limit(for: .jar, runtimeReady: true), .seconds(180))
+        XCTAssertEqual(retry.limit(for: .jar, runtimeReady: false), .seconds(180))
+    }
+
+    @MainActor
+    func testTimedOutSourcesReleaseSlotsForLaterResults() async {
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let revision = UUID()
+        defer { SearchHealth.shared.remove(revision: revision) }
+        let sources = (0...10).map { index in
+            let path = index == 10 ? "repeat" : "blocked"
+            let api = URL(string: "https://s\(index).example/\(path)")!
+            let site = Site(key: "\(index)", name: path, api: api, type: 1)
+            return Station(id: .site(revision, site.key), revision: revision, name: path, site: site, channels: [])
+        }
+        let window = MediaClient.SearchWindow(regular: .milliseconds(300), jar: .seconds(1), startupGrace: .zero)
+        var results = SearchResults()
+        await MediaClient(session: session).search("海", in: sources, window: window) { station, movies, error in
+            results.receive(station, movies: movies, error: error)
+        }
+        XCTAssertEqual(results.finished.count, sources.count)
+        XCTAssertEqual(results.failures.count, 10)
+        XCTAssertTrue(results.failures.allSatisfy { $0.reason.contains("超时") })
+        XCTAssertEqual(results.groups.map(\.station.id), [sources[10].id])
     }
 
     @MainActor
@@ -271,17 +306,34 @@ final class MediaClientTests: XCTestCase {
         XCTAssertNil(blocked)
     }
 
+    @MainActor
     func testHomeOpensFirstCategoryAndKeepsFiltersAndPagination() async throws {
         let session = makeSession()
         defer { session.invalidateAndCancel() }
         let api = url.deletingLastPathComponent().appendingPathComponent("categories")
         let site = Site(key: "s", name: "家庭", api: api, type: 1)
         let station = Station(id: .site(UUID(), "s"), revision: UUID(), name: site.name, site: site, channels: [])
-        let home = try await MediaClient(session: session).home(at: station)
+        let client = MediaClient(session: session)
+        var previews = [StationHome]()
+        let home = try await client.home(at: station) { previews.append($0) }
+        XCTAssertEqual(previews.count, 1)
+        XCTAssertEqual(previews.first?.category, "movie")
+        XCTAssertEqual(previews.first?.page.categories, home.page.categories)
+        XCTAssertEqual(previews.first?.page.movies, [])
         XCTAssertEqual(home.page.movies.map(\.name), ["电影"])
         XCTAssertEqual(home.category, "movie")
         XCTAssertEqual(home.page.categories.first?.name, "电影")
         XCTAssertTrue(home.page.hasMore)
+
+        let interrupted = Task {
+            try await client.home(at: station) { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do {
+            _ = try await interrupted.value
+            XCTFail("Cancelled home continued to its first category")
+        } catch is CancellationError {}
     }
 
     func testHomeAndSearchFillOnlyMissingPostersByID() async throws {

@@ -46,6 +46,20 @@ actor RecentSearch {
 
 extension MediaClient {
     typealias SearchHandler = @MainActor @Sendable (Station, [Movie], String?) -> Void
+    struct SearchWindow: Sendable {
+        let regular: Duration
+        let jar: Duration
+        let startupGrace: Duration
+
+        static let aggregate = Self(regular: .seconds(15), jar: .seconds(20), startupGrace: .seconds(10))
+        static let full = Self(regular: .seconds(30), jar: .seconds(180), startupGrace: .zero)
+
+        func limit(for plugin: Site.Plugin?, runtimeReady: Bool) -> Duration {
+            guard plugin == .jar else { return regular }
+            return runtimeReady ? jar : jar + startupGrace
+        }
+    }
+
     static let initialSearchWidth = 6
     private static let additionalSearchWidth = 4
 
@@ -67,7 +81,9 @@ extension MediaClient {
     }
 
     // Android TV's SiteViewModel gives each site its time only after a slot opens.
-    func search(_ query: String, in sources: [Station], receive: @escaping SearchHandler) async {
+    func search(
+        _ query: String, in sources: [Station], window: SearchWindow = .aggregate, receive: @escaping SearchHandler
+    ) async {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !Task.isCancelled else { return }
         let keyword = Self.searchTerm(text)
@@ -94,7 +110,7 @@ extension MediaClient {
             func enqueue(_ source: Station) {
                 group.addTask {
                     do {
-                        let page = try await self.fetchSearch(at: source, keyword: keyword, number: 1)
+                        let page = try await self.fetchSearch(at: source, keyword: keyword, number: 1, window: window)
                         if !Task.isCancelled { await receive(source, page.movies, nil) }
                     } catch {
                         if !Task.isCancelled { await receive(source, [], error.localizedDescription) }
@@ -141,22 +157,40 @@ extension MediaClient {
         return try await fetchSearch(at: station, keyword: term, number: number)
     }
 
-    private func fetchSearch(at station: Station, keyword: String, number: Int) async throws -> Page {
+    private func fetchSearch(
+        at station: Station, keyword: String, number: Int, window: SearchWindow = .full
+    ) async throws -> Page {
         try Task.checkCancellation()
         let start = ContinuousClock.now
         do {
-            let page = try await withThrowingTaskGroup(of: Page.self) { group in
-                group.addTask { try await self.page(at: station, for: .search(keyword, number)) }
-                group.addTask {
-                    // Java starts its 30 s search clock inside the spider. This bounds a stalled cold start.
-                    let limit = station.site?.plugin == .jar ? 180 : 30
-                    try await Task.sleep(for: .seconds(limit))
-                    throw MediaError("搜索超时，请稍后重试。")
+            // A task group would keep the slot until a cancelled Java call actually returned.
+            let (answers, reply) = AsyncStream<Result<Page, Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+            #if canImport(TVCore)
+                let ready = PluginPreparation.runtimeReady
+            #else
+                let ready = true
+            #endif
+            let limit = window.limit(for: station.site?.plugin, runtimeReady: ready)
+            let request = Task {
+                do {
+                    try Task.checkCancellation()
+                    let page = try await self.page(at: station, for: .search(keyword, number))
+                    reply.yield(.success(page))
+                } catch {
+                    reply.yield(.failure(error))
                 }
-                defer { group.cancelAll() }
-                guard let result = try await group.next() else { throw CancellationError() }
-                return result
             }
+            let timer = Task {
+                try await Task.sleep(for: limit)
+                reply.yield(.failure(MediaError("搜索超时，请稍后重试。")))
+            }
+            var iterator = answers.makeAsyncIterator()
+            let answer = await iterator.next()
+            reply.finish()
+            request.cancel()
+            timer.cancel()
+            guard let result = answer else { throw CancellationError() }
+            let page = try result.get()
             try Task.checkCancellation()
             await SearchHealth.shared.record(
                 station, count: page.movies.count,

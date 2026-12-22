@@ -10,6 +10,12 @@ import enum TVCore.PlayerEngine
 import enum TVCore.Remux
 import enum TVCore.SeekResume
 
+extension PlayerEngine {
+    func usesMPV(drive: Bool, live: Bool, airPlay: Bool) -> Bool {
+        self == .mpv || (self == .automatic && drive && !live && !airPlay)
+    }
+}
+
 @MainActor
 struct PlayerScreen: View {
     private enum Phase {
@@ -56,7 +62,7 @@ struct PlayerScreen: View {
     @State private var resumeAfterEditing = false
     @State private var skip: PlaybackSkip
     @AppStorage(PlayerEngine.key) private var engine = PlayerEngine.automatic
-    @State private var automaticFallback = false
+    @State private var automaticFallback: PlayerEngine?
     @State private var resumeChecked = false
     @State private var compatibility: CompatibilityPlayer?
     @State private var volume = 1.0
@@ -166,6 +172,9 @@ struct PlayerScreen: View {
         #endif
         .onReceive(Timer.publish(every: 8, on: .main, in: .common).autoconnect()) { _ in
             if playbackStatus == .playing { save() }
+        }
+        .onReceive(events(AVAudioSession.routeChangeNotification)) { _ in
+            if compatibility != nil, playbackStatus != .paused, airPlayActive { switchToSystemPlayer() }
         }
         .onReceive(events(AVPlayerItem.didPlayToEndTimeNotification)) { note in
             guard let item = note.object as? AVPlayerItem, item === player?.currentItem else { return }
@@ -662,6 +671,7 @@ struct PlayerScreen: View {
     }
 
     private func setPaused(_ paused: Bool) {
+        if !paused, compatibility != nil, airPlayActive, switchToSystemPlayer() { return }
         if paused { player?.pause() } else { player?.play() }
         compatibility?.setPaused(paused)
     }
@@ -764,9 +774,9 @@ struct PlayerScreen: View {
         if let end, position >= end { finish() } else { setPaused(false) }
     }
 
-    private func select(_ next: Int, recovering: Bool = false) {
+    private func select(_ next: Int, recovering: PlayerEngine? = nil) {
         guard queue.indices.contains(next) else { return }
-        stop(keepingSource: recovering)
+        stop(keepingSource: recovering != nil)
         if next != index {
             offset = 0
             liveLine = 0
@@ -774,7 +784,7 @@ struct PlayerScreen: View {
         index = next
         automaticFallback = recovering
         fallback = nil
-        phase = .loading(recovering ? .switching : .resolving)
+        phase = .loading(recovering != nil ? .switching : .resolving)
         request = UUID()
     }
 
@@ -996,7 +1006,7 @@ struct PlayerScreen: View {
         else { return }
         if let item = player?.currentItem {
             retryOpening.send((item, .picture))
-        } else if compatibility != nil {
+        } else if compatibility != nil, !switchToSystemPlayer() {
             fail(OpeningFailure.picture.rawValue)
         }
     }
@@ -1006,9 +1016,21 @@ struct PlayerScreen: View {
         return code == .decodeFailed || code == .decoderNotFound || code == .decoderTemporarilyUnavailable
     }
 
+    private var airPlayActive: Bool {
+        player?.isExternalPlaybackActive == true
+            || AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
+
+    @discardableResult
+    private func switchToSystemPlayer() -> Bool {
+        guard engine == .automatic, automaticFallback == nil, plugin != nil, request != nil else { return false }
+        select(index, recovering: .avPlayer)
+        return true
+    }
+
     private func nativeFailure(_ issue: OpeningFailure) {
-        if issue != .source, engine == .automatic, !automaticFallback, player?.isExternalPlaybackActive != true {
-            select(index, recovering: true)
+        if issue != .source, engine == .automatic, automaticFallback == nil, !airPlayActive {
+            select(index, recovering: .mpv)
         } else {
             fail(issue.rawValue)
         }
@@ -1018,23 +1040,22 @@ struct PlayerScreen: View {
         guard queue.indices.contains(index) else { return fail("没有可播放的剧集。") }
         do {
             // Repeating a plugin play request may create another transfer in the user's drive.
-            if automaticFallback, let plugin {
-                return try await prepareCompatibility(plugin, token: currentRequest, reusing: true)
+            if automaticFallback != nil, let plugin {
+                return try await playPlugin(plugin, token: currentRequest)
             }
             let target = try await resolve(index, liveLine)
             guard !Task.isCancelled, request == currentRequest else {
                 if case .plugin(let channel) = target { PluginPlayback.release(channel.url) }
                 return
             }
-            let useMPV = automaticFallback || engine == .mpv
-            let item: AVPlayerItem
             switch target {
             case .web(let page):
                 phase = .web(page)
                 return
             case .media(let stream, let page):
                 fallback = page
-                if useMPV {
+                let drive = !stream.isFileURL && Opening.isDriveLine(lineName)
+                if (automaticFallback ?? engine).usesMPV(drive: drive, live: isLive, airPlay: airPlayActive) {
                     if stream.isFileURL {
                         let bytes = try Remux.fileSource(stream)
                         return try startCompatibility(.bytes(bytes, stream.lastPathComponent))
@@ -1043,33 +1064,49 @@ struct PlayerScreen: View {
                     plugin = session
                     return try await prepareCompatibility(session, token: currentRequest)
                 }
-                item = AVPlayerItem(url: stream)
+                try await startNative(AVPlayerItem(url: stream))
             case .plugin(let channel):
                 let session = PluginPlayback(channel) { [resolve, index, liveLine] in
                     guard case .plugin(let fresh) = try? await resolve(index, liveLine) else { return nil }
                     return (fresh.url, fresh.headers)
                 }
                 plugin = session
-                if useMPV { return try await prepareCompatibility(session, token: currentRequest) }
-                phase = .loading(session.isPlaylist ? .playlist : .preparing)
-                item = try await session.prepare()
-                guard !Task.isCancelled, request == currentRequest else {
-                    session.stop()
-                    return
-                }
+                try await playPlugin(session, token: currentRequest)
             }
-            beginBuffering(item)
-            let activePlayer = AVPlayer(playerItem: item)
-            activePlayer.isMuted = true
-            activePlayer.volume = Float(volume)
-            activePlayer.defaultRate = speed
-            player = activePlayer
-            try activateAudio()
-            try await observe(item, on: activePlayer)
         } catch {
             guard !Task.isCancelled, request == currentRequest else { return }
             fail((error as? LocalizedError)?.errorDescription ?? "暂时无法开始播放，请重试。")
         }
+    }
+
+    private func playPlugin(_ session: PluginPlayback, token: UUID) async throws {
+        if automaticFallback == nil {
+            phase = .loading(session.isPlaylist ? .playlist : .preparing)
+            // A generic plugin proxy may only become a drive stream after resolution.
+            try await session.resolveSource()
+            guard !Task.isCancelled, request == token else { return }
+        }
+        let drive = session.isDrive || Opening.isDriveLine(lineName)
+        if (automaticFallback ?? engine).usesMPV(drive: drive, live: isLive, airPlay: airPlayActive) {
+            return try await prepareCompatibility(session, token: token, reusing: automaticFallback == .mpv)
+        }
+        let item = try await session.prepare()
+        guard !Task.isCancelled, request == token else {
+            session.stop()
+            return
+        }
+        try await startNative(item)
+    }
+
+    private func startNative(_ item: AVPlayerItem) async throws {
+        beginBuffering(item)
+        let activePlayer = AVPlayer(playerItem: item)
+        activePlayer.isMuted = true
+        activePlayer.volume = Float(volume)
+        activePlayer.defaultRate = speed
+        player = activePlayer
+        try activateAudio()
+        try await observe(item, on: activePlayer)
     }
 
     private func activateAudio() throws {
@@ -1079,14 +1116,20 @@ struct PlayerScreen: View {
     }
 
     private func prepareCompatibility(_ adapter: PluginPlayback, token: UUID, reusing: Bool = false) async throws {
-        phase = .loading(automaticFallback ? .switching : .preparing)
-        let input = try await adapter.prepareCompatibility(reusing: reusing)
-        guard !Task.isCancelled, request == token else {
-            await input.close()
-            adapter.stop()
-            return
+        phase = .loading(automaticFallback != nil ? .switching : .preparing)
+        do {
+            let input = try await adapter.prepareCompatibility(reusing: reusing)
+            guard !Task.isCancelled, request == token else {
+                await input.close()
+                adapter.stop()
+                return
+            }
+            try startCompatibility(input)
+            if airPlayActive { switchToSystemPlayer() }
+        } catch {
+            guard !Task.isCancelled, request == token else { return }
+            if !switchToSystemPlayer() { throw error }
         }
-        try startCompatibility(input)
     }
 
     private func startCompatibility(_ input: CompatibilityPlayer.Input) throws {
@@ -1095,7 +1138,7 @@ struct PlayerScreen: View {
         resumeChecked = false
         compatibility = session
         openingBegan = .now
-        openingText = automaticFallback ? "正在用 mpv 恢复画面" : "正在用 mpv 打开视频"
+        openingText = automaticFallback == .mpv ? "正在用 mpv 恢复画面" : "正在用 mpv 打开视频"
         phase = .loading(.buffering)
         do { try activateAudio() } catch {
             Task { await input.close() }
@@ -1118,10 +1161,15 @@ struct PlayerScreen: View {
         }
         switch event {
         case .failed:
+            if case .loading = phase, switchToSystemPlayer() { return }
             return fail("兼容内核无法播放此视频，已停止。请检查线路或切换内核。")
         case .finished:
             guard !seeking else { return }
-            if case .playing = phase, firstPicture.ready { finish() } else { fail(OpeningFailure.picture.rawValue) }
+            if case .playing = phase, firstPicture.ready {
+                finish()
+            } else if !switchToSystemPlayer() {
+                fail(OpeningFailure.picture.rawValue)
+            }
             return
         case .restarted(let destination):
             if let destination {

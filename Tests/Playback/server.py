@@ -96,6 +96,13 @@ class Handler(BaseHTTPRequestHandler):
                 };
             """.encode()
             content = "application/javascript"
+        elif uri.path == "/shared-cover.jpg":
+            Handler.requests[self.path] += 1
+            if Handler.requests[self.path] > 1:
+                return self.send_error(409)
+            time.sleep(0.3)
+            body = Path("Resources/Assets.xcassets/Tide.imageset/Tide.jpg").read_bytes()
+            content = "image/jpeg"
         elif self.path == "/cover.jpg":
             if (self.headers.get("Referer") != "https://poster.example/"
                     or self.headers.get("User-Agent") != "LocalPoster"):

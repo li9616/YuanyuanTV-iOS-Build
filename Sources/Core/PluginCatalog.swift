@@ -31,6 +31,12 @@
 
     extension Library {
         func warmPlugin() async {
+            // A cold index is opening its own JAR now. Don't start a second spider for a future search.
+            if let home = homeStation, home.site?.plugin == .jar, home.site?.indexOnly == true,
+                home.plugins != nil, !home.prefersPublicCharts, await home.cachedHome() == nil
+            {
+                return
+            }
             for station in await warmUpCandidates {
                 guard !Task.isCancelled else { return }
                 guard let client = try? station.pluginClient(), PluginWarmUp.eligible(client.site) else { continue }
@@ -95,22 +101,33 @@
             return parsed.sites[key]?.api == "csp_S_zpsGuard"
         }
 
-        func pluginPage(_ action: Catalog.Action, filters: [String: String]) async throws -> Page {
+        func pluginPage(
+            _ action: Catalog.Action,
+            filters: [String: String],
+            preview: MediaClient.HomeHandler? = nil
+        ) async throws -> Page {
             try Task.checkCancellation()
             let client = try pluginClient()
             let result: CatalogPage
             let page: Int
             switch action {
             case .home:
+                if site?.plugin == .jar, let preview {
+                    let first = try await client.homePreview()
+                    try Task.checkCancellation()
+                    let initial = Self.homePage(first.page, items: first.items)
+                    guard let token = first.token else { return initial }
+                    if !initial.movies.isEmpty || !initial.categories.isEmpty {
+                        await preview(StationHome(page: initial))
+                    }
+                    try Task.checkCancellation()
+                    let final = try await client.homeContinue(token: token)
+                    try Task.checkCancellation()
+                    return Self.homePage(final.page, items: final.items)
+                }
                 if site?.indexOnly == true {
                     let recommendations = try await client.recommendationPage()
-                    let movies = recommendations.items.map { item -> Movie in
-                        if case .detail(let video) = item.destination { return Movie(plugin: video) }
-                        return Movie(
-                            id: item.id, name: item.name, poster: item.poster?.url, remark: item.remarks,
-                            summary: "", lines: [], posterHeaders: item.poster?.headers)
-                    }
-                    return Page(movies: movies, categories: Self.categories(recommendations.categories), hasMore: false)
+                    return Self.indexPage(recommendations.items, categories: recommendations.categories)
                 }
                 result = try await client.home()
                 page = 1
@@ -135,6 +152,23 @@
             return Page(
                 movies: movies, categories: Self.categories(result.categories),
                 hasMore: !movies.isEmpty && page < result.pageCount)
+        }
+
+        private static func homePage(_ page: CatalogPage, items: [Recommendation]?) -> Page {
+            if let items { return indexPage(items, categories: page.categories) }
+            let movies = Self.movies(page)
+            return Page(
+                movies: movies, categories: categories(page.categories), hasMore: !movies.isEmpty && page.pageCount > 1)
+        }
+
+        private static func indexPage(_ items: [Recommendation], categories options: [TVCore.Category]) -> Page {
+            let movies = items.map { item -> Movie in
+                if case .detail(let video) = item.destination { return Movie(plugin: video) }
+                return Movie(
+                    id: item.id, name: item.name, poster: item.poster?.url, remark: item.remarks,
+                    summary: "", lines: [], posterHeaders: item.poster?.headers)
+            }
+            return Page(movies: movies, categories: categories(options), hasMore: false)
         }
 
         static func movies(_ result: CatalogPage) -> [Movie] {

@@ -60,11 +60,11 @@ struct Opening {
     }
 
     static func isDriveLine(_ group: String) -> Bool {
-        let group = group.lowercased()
+        let group = group.lowercased().filter { !$0.isWhitespace }
         return group.hasPrefix("uc")
             || [
                 "夸克", "夸父", "quark", "uc网盘", "优汐", "迅雷", "xunlei", "嘟嘟", "百度", "度盘", "baidu", "阿狸", "阿里", "aliyun",
-                "115网盘",
+                "115网盘", "115云盘", "123云盘", "123网盘", "天翼云盘", "光鸭云盘", "移动云盘",
             ].contains { group.contains($0) }
     }
 

@@ -114,6 +114,7 @@ final class CatalogTests: XCTestCase {
         try library.save(to: file)
         let restored = try Library.read(from: file)
         XCTAssertEqual(restored.homeStation?.site?.publicCharts, true)
+        XCTAssertEqual(restored.homeStation?.prefersPublicCharts, false)
         XCTAssertEqual(restored.homeStation?.plugins, catalog.plugins)
         XCTAssertEqual(restored.homeStation?.id.feedID, feed.id)
     }
@@ -133,7 +134,9 @@ final class CatalogTests: XCTestCase {
             XCTAssertNil(try Catalog.subscription(data, base: FeedPreset.fan.url).sites.first?.publicCharts)
             var library = Library()
             let feed = try library.install(sub, name: preset.name, url: preset.url)
+            XCTAssertEqual(library.homeStation?.prefersPublicCharts, false)
             library.allowPlugins(true, for: feed.id)
+            XCTAssertEqual(library.homeStation?.prefersPublicCharts, true)
             let home = try XCTUnwrap(library.homeStation)
             XCTAssertTrue(home.site?.indexOnly == true)
             XCTAssertEqual(

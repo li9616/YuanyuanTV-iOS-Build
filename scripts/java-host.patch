@@ -283,7 +283,24 @@
              return new JSONObject().put("result", JSONObject.NULL).toString();
 --- a/PluginSession.java
 +++ b/PluginSession.java
-@@ -26,8 +26,8 @@
+@@ -6,12 +6,16 @@
+
+ /** Keeps one spider and its detail-dependent playback state alive across requests. */
+ public final class PluginSession {
++    // Keep staged home answers bounded. Large answers stay on the original one-shot path.
++    private static final int MAX_HOME_PREVIEW_CHARS = 256 * 1024;
+     private final Spider spider;
+     private final Throwable initializationWarning;
+     private String detailID;
+     /** The vod_id the plugin's detail answer named, which the app sends back as detailID; 酷狗 answers
+      *  with another id than it was asked for and crashes when asked for details with its own. */
+     private String detailVideoID;
++    private String homeToken;
++    private JSONObject pendingHome;
+     private final CloudDriveBridge bridge;
+
+     public PluginSession(Spider spider) { this(spider, null); }
+@@ -26,8 +30,8 @@
          return bridge == null ? null : bridge.recoverProxy(address);
      }
 
@@ -294,7 +311,7 @@
      }
 
      /**
-@@ -68,7 +68,10 @@
+@@ -68,7 +72,10 @@
                  detailID = required;
                  detailVideoID = videoID(detail);
              }
@@ -306,7 +323,7 @@
              String result = content(play, false);
              // The plugin has no sign-in for this line's drive: it signs in itself (the app shows its code), then the line is asked again.
              String drive = bridge == null ? null : OwnDriveSignIn.missingDrive(result);
-@@ -82,7 +85,13 @@
+@@ -82,9 +89,32 @@
              detailVideoID = videoID(result);
              return result;
          }
@@ -319,8 +336,28 @@
 +            return content(() -> spider.searchContent(query, false, page), true);
 +        }
          if (params.has("t")) return content(() -> spider.categoryContent(params.getString("t"), params.optString("pg", "1"), true, extend(params)), true);
-         JSONObject home = new JSONObject(content(() -> spider.homeContent(true), true, false));
+-        JSONObject home = new JSONObject(content(() -> spider.homeContent(true), true, false));
++        // The source gate serializes access. Reuse a preview once, only on the spider that produced it.
++        JSONObject home = homeToken != null && homeToken.equals(params.optString("_homeContinue")) ? pendingHome : null;
++        homeToken = null;
++        pendingHome = null;
++        String raw = home == null ? content(() -> spider.homeContent(true), true, false) : null;
++        if (home == null) home = new JSONObject(raw);
++        else home.remove("_moreHome");
++        String preview = params.optString("_homePreview", "");
++        if (!preview.isEmpty() && raw != null && raw.length() <= MAX_HOME_PREVIEW_CHARS) {
++            var list = home.optJSONArray("list");
++            var categories = home.optJSONArray("class");
++            if ((list != null && list.length() > 0) || (categories != null && categories.length() > 0)) {
++                checkInitialization(home);
++                homeToken = preview;
++                pendingHome = home;
++                return home.put("_moreHome", preview).toString();
++            }
++        }
          // Recommendations are optional, and TVBox ignores anything that isn't an object: the aowu
+         // Bili spiders answer "[]" here, which used to fail their whole home page.
+         String recommended = content(() -> spider.homeVideoContent(), true, false);
 --- a/CloudDriveBridge.java
 +++ b/CloudDriveBridge.java
 @@ -28,7 +28,7 @@

@@ -49,10 +49,13 @@ final class OpeningTests: XCTestCase {
     }
 
     func testKnownCloudDriveLineAliasesRequirePictureConfirmation() {
-        for group in ["夸克", "夸父", "优汐", "嘟嘟", "阿狸", "阿里云盘", "UC", "UC网盘", "Xunlei", "QuArK", "115网盘"] {
+        for group in [
+            "夸克", "夸父", "优汐", "嘟嘟", "阿狸", "阿里云盘", "UC", "UC网盘", "Xunlei", "QuArK", "115 网盘",
+            "🔥 UC 网盘", "百度网盘", "度盘", "迅雷", "115云盘", "123 云盘", "天翼云盘", "光鸭云盘", "中国移动云盘",
+        ] {
             XCTAssertTrue(Opening.isDriveLine(group), group)
         }
-        for group in ["腾讯", "影视", ""] {
+        for group in ["腾讯", "影视", "第123集", "线路115", ""] {
             XCTAssertFalse(Opening.isDriveLine(group), group)
         }
     }

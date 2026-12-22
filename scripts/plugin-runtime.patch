@@ -333,7 +333,49 @@
          client.sniffAds = subscription.sniffAds
          client.sniffRules = subscription.sniffRules
          return client
-@@ -760,6 +762,9 @@
+@@ -613,6 +615,25 @@
+     public func home() async throws -> CatalogPage {
+         CatalogPage(json: try await homeJSON(), origin: origin)
+     }
++
++    /// Publish the spider's first usable page before asking it for recommendations.
++    public func homePreview() async throws -> (page: CatalogPage, items: [Recommendation]?, token: String?) {
++        let token = UUID().uuidString
++        let json = try await request(["_homePreview": token])
++        let first = pluginHome(json)
++        return (first.page, first.items, json["_moreHome"]?.string == token ? token : nil)
++    }
++
++    public func homeContinue(token: String) async throws -> (page: CatalogPage, items: [Recommendation]?) {
++        try Task.checkCancellation()
++        return pluginHome(try await request(["_homeContinue": token]))
++    }
++
++    private func pluginHome(_ json: [String: JSONValue]) -> (page: CatalogPage, items: [Recommendation]?) {
++        let items = site.raw["indexs"]?.int == 1 ? recommendationItems(json) : nil
++        return (CatalogPage(json: json, origin: origin), items)
++    }
++
+     /// The source's home answer. A CMS API (type 1) answers its plain home call like `ac=list`: names and remarks
+     /// but no `vod_pic`. As other TVBox clients do, the posters then come from one `ac=detail` call for those ids.
+     private func homeJSON() async throws -> [String: JSONValue] {
+@@ -656,11 +677,14 @@
+     /// The home answer as recommendations plus the source's categories, from one plugin call.
+     public func recommendationPage() async throws -> (items: [Recommendation], categories: [Category]) {
+         let json = try await homeJSON()
++        return (recommendationItems(json), CatalogPage(json: json, origin: origin).categories)
++    }
++    private func recommendationItems(_ json: [String: JSONValue]) -> [Recommendation] {
+         var seen = Set<String>()
+         let items = (json["list"]?.array ?? []).compactMap { entry in
+             entry.object.flatMap { Recommendation(json: $0, origin: origin, isIndex: (site.raw["indexs"]?.int ?? 0) == 1) }
+         }.filter { seen.insert($0.id).inserted }
+-        return (items, CatalogPage(json: json, origin: origin).categories)
++        return items
+     }
+     /// A search (`query`) or one page of a category, narrowed by the category's filter `choices` (key to value).
+     public func list(category: String?, query: String, page: Int, filters choices: [String: String] = [:]) async throws -> CatalogPage {
+@@ -760,6 +784,9 @@
              if !forDownload { CatPawDanmaku.remember(self) }
              var params = ["play": episode.address, "flag": episode.flag]
              if site.type == 3 { params["detailID"] = episode.videoID }
@@ -343,3 +385,35 @@
              let result = try await request(params)
              if let message = Self.providerError(result) { throw TVError.unsupported(message) }
              if let fields = result["header"]?.object { headers.merge(fields.compactMapValues(\.string)) { _, new in new } }
+--- a/DoubanCatalog.swift
++++ b/DoubanCatalog.swift
+@@ -40,2 +40,29 @@
+         request.setValue(referer, forHTTPHeaderField: "Referer")
++        if start == 0 {
++            request.timeoutInterval = 8
++            let direct = request
++            let relay = MetadataProxy.route(direct)
++            if relay.url != direct.url {
++                // A slow relay must not block first paint. Only these public lists use the second route.
++                return try await withThrowingTaskGroup(of: [Item].self) { group in
++                    defer { group.cancelAll() }
++                    for target in [relay, direct] {
++                        group.addTask {
++                            if target.url == direct.url { try await Task.sleep(for: .milliseconds(600)) }
++                            let (data, response) = try await session.data(for: target)
++                            guard let http = response as? HTTPURLResponse,
++                                  target.url == direct.url || http.value(forHTTPHeaderField: MetadataProxy.mark) != nil
++                            else { throw TVError.invalidConfiguration }
++                            guard http.statusCode == 200 else { throw TVError.http(http.statusCode) }
++                            let rows = try parse(data)
++                            guard !rows.isEmpty else { throw TVError.invalidConfiguration }
++                            return rows
++                        }
++                    }
++                    if case .success(let rows)? = await group.nextResult() { return rows }
++                    try Task.checkCancellation()
++                    return try await group.next() ?? []
++                }
++            }
++        }
+         let (data, response) = try await MetadataProxy.data(for: request, session: session)

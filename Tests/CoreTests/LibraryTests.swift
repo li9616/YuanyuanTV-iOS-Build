@@ -349,6 +349,12 @@ final class LibraryTests: XCTestCase {
         let movie = try XCTUnwrap(home.snapshot(for: station)?.page.movies.first)
         XCTAssertNil(movie.posterHeaders)
         XCTAssertTrue(movie.lines.isEmpty)
+        var setting = sample
+        setting.action = "settings"
+        home.page.movies = [setting, sample]
+        XCTAssertEqual(home.snapshot(for: station)?.page.movies, [movie])
+        home.page.movies = [setting]
+        XCTAssertNil(home.snapshot(for: station))
         home.page.movies = []
         XCTAssertNil(home.snapshot(for: station))
         library.allowPlugins(false, for: id)

@@ -13,11 +13,13 @@ struct StationHome: Codable, Sendable {
     }
 
     func snapshot(for station: Station) -> StationHome? {
-        guard station.homeKey != nil, !page.movies.isEmpty, !page.movies.contains(where: { $0.action != nil }) else {
-            return nil
-        }
+        guard station.homeKey != nil else { return nil }
         var copy = self
-        copy.page.movies = page.movies.map { Listing(origin: station.id, movie: $0).snapshot.movie }
+        copy.page.movies = page.movies.compactMap { movie in
+            guard movie.action == nil else { return nil }
+            return Listing(origin: station.id, movie: movie).snapshot.movie
+        }
+        guard !copy.page.movies.isEmpty else { return nil }
         return copy
     }
 }
@@ -29,6 +31,10 @@ extension Category {
 }
 
 extension Station {
+    var prefersPublicCharts: Bool {
+        site?.publicCharts == true && plugins != nil && !FeedPreset.fan.matches(plugins?.origin)
+    }
+
     var homeKey: String? {
         guard case .site(let feed, let key) = id, let site, site.plugin == nil || plugins != nil else { return nil }
         return "home-v1|\(feed)|\(revision)|\(key)"
@@ -36,8 +42,12 @@ extension Station {
 }
 
 extension MediaClient {
-    func home(at station: Station) async throws -> StationHome {
-        let home = try await page(at: station, for: .home)
+    typealias HomeHandler = @MainActor @Sendable (StationHome) -> Void
+
+    func home(at station: Station, preview: HomeHandler? = nil) async throws -> StationHome {
+        try Task.checkCancellation()
+        let home = try await page(at: station, for: .home, preview: preview)
+        try Task.checkCancellation()
         #if canImport(TVCore)
             if station.site?.publicCharts == true, home.categories == Category.charts {
                 return StationHome(page: home, category: Category.charts[0].id)
@@ -46,6 +56,7 @@ extension MediaClient {
         guard station.site != nil, home.movies.isEmpty, let first = home.categories.first else {
             return StationHome(page: home)
         }
+        await preview?(StationHome(page: home, category: first.id))
         try Task.checkCancellation()
         var list = try await page(at: station, for: .category(first.id, 1), filters: first.initialChoices)
         list.categories = home.categories
@@ -63,21 +74,24 @@ extension MediaClient {
     }
 
     extension MediaClient {
+        static let movieChartKey = "douban-hot-movies-v1"
+
         func loadHome(
-            at station: Station, force: Bool,
-            show: @MainActor (StationHome) -> Void
+            at station: Station, force: Bool, keepingVisible: Bool = false,
+            show: @escaping HomeHandler
         ) async throws {
             let ticket = MediaCache.shared.ticket()
             let cached = await station.cachedHome()
             try Task.checkCancellation()
-            if let cached { await show(cached.value) }
+            if let cached, !keepingVisible { await show(cached.value) }
             var result: StationHome
             if let cached, !force, (0..<1800).contains(cached.age()) {
                 result = cached.value
             } else {
                 // Fan's index can fail on either its home request or the automatic first category.
                 do {
-                    result = try await home(at: station)
+                    // A refresh should keep the last usable grid visible until its replacement is complete.
+                    result = try await home(at: station, preview: cached == nil && !keepingVisible ? show : nil)
                 } catch let failure as PluginIncompatible
                     where station.site?.publicCharts == true && FeedPreset.fan.matches(station.plugins?.origin)
                 {
@@ -92,7 +106,7 @@ extension MediaClient {
                     }
                 }
                 try Task.checkCancellation()
-                if cached != nil, result.page.movies.isEmpty { throw MediaError("站点暂时没有返回影片。") }
+                if cached != nil || keepingVisible, result.page.movies.isEmpty { throw MediaError("站点暂时没有返回影片。") }
                 await show(result)
                 await station.saveHome(result, ticket: ticket)
             }
@@ -111,6 +125,13 @@ extension MediaClient {
     extension Station {
         func cachedHome() async -> AnswerCache.Kept<StationHome>? {
             guard let homeKey else { return nil }
+            // Only the public chart endpoint writes this key. Plugin answers stay under their station revision.
+            if prefersPublicCharts,
+                let chart = AnswerCache.shared.kept(StationHome.self, for: MediaClient.movieChartKey),
+                (0..<300).contains(chart.age())
+            {
+                return chart
+            }
             let cached = AnswerCache.shared.kept(StationHome.self, for: homeKey)
             // Older builds could save the plugin's verification notice as a film.
             if let movies = cached?.value.page.movies, movies.count == 1,
@@ -123,7 +144,9 @@ extension MediaClient {
 
         func saveHome(_ home: StationHome, ticket: MediaCache.Ticket) async {
             guard let homeKey, !Task.isCancelled, let snapshot = home.snapshot(for: self) else { return }
-            AnswerCache.shared.store(snapshot, for: homeKey, keep: 7 * 86400, ticket: ticket)
+            // Never persist plugin actions. Refresh a partial snapshot even on a quick return.
+            let fetched: Date = snapshot.page.movies.count == home.page.movies.count ? Date() : .distantPast
+            AnswerCache.shared.store(snapshot, for: homeKey, fetched: fetched, keep: 7 * 86400, ticket: ticket)
         }
     }
 #endif

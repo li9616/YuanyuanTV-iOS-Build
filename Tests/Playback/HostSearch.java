@@ -39,12 +39,49 @@ public final class HostSearch {
         });
         if (new JSONObject(pagedOnly.request(query.put("pg", "1"))).getInt("page") != 1)
             throw new AssertionError("Three-argument-only spider");
+        checkStagedHome();
         checkBranchConversion();
         checkLazyResources(Path.of(args[1]), Path.of(args[0]).resolveSibling("cache with spaces"));
         checkStartupPort();
         checkDetailDuringSearch(Path.of(args[0]));
         checkIdleProxies();
         checkProxyFallback();
+    }
+
+    private static void checkStagedHome() throws Exception {
+        var homes = new AtomicInteger();
+        var recommendations = new AtomicInteger();
+        var spider = new Spider() {
+            @Override public String homeContent(boolean filter) {
+                homes.incrementAndGet();
+                return "{\"class\":[{\"type_id\":\"films\",\"type_name\":\"Films\"}],"
+                    + "\"list\":[{\"vod_id\":\"base\",\"vod_name\":\"Base\"}]}";
+            }
+            @Override public String homeVideoContent() {
+                recommendations.incrementAndGet();
+                return "{\"list\":[{\"vod_id\":\"recommendation\",\"vod_name\":\"Recommended\"}]}";
+            }
+        };
+        var session = new PluginSession(spider);
+        String token = java.util.UUID.randomUUID().toString();
+        var first = new JSONObject(session.request(new JSONObject().put("_homePreview", token)));
+        if (!token.equals(first.optString("_moreHome")) || recommendations.get() != 0)
+            throw new AssertionError("Home preview waited for recommendations");
+        var completed = new JSONObject(session.request(new JSONObject().put("_homeContinue", token)));
+        if (homes.get() != 1 || recommendations.get() != 1 || completed.has("_moreHome")
+            || completed.getJSONArray("class").length() != 1
+            || !"recommendation".equals(completed.getJSONArray("list").getJSONObject(0).getString("vod_id")))
+            throw new AssertionError("Home continuation did not complete recommendations");
+        var stale = new JSONObject(session.request(new JSONObject().put("_homeContinue", token + "-stale")));
+        if (homes.get() != 2 || recommendations.get() != 2 || stale.has("_moreHome"))
+            throw new AssertionError("Stale home continuation did not fall back");
+        var empty = new PluginSession(new Spider() {
+            @Override public String homeContent(boolean filter) { return "{}"; }
+            @Override public String homeVideoContent() { return "{\"list\":[{\"vod_id\":\"only\"}]}"; }
+        }, new IllegalStateException("partial init"));
+        var only = new JSONObject(empty.request(new JSONObject().put("_homePreview", token)));
+        if (only.has("_moreHome") || only.getJSONArray("list").length() != 1)
+            throw new AssertionError("Empty home lost its recommendations");
     }
 
     private static void checkLazyResources(Path jar, Path cache) throws Exception {
