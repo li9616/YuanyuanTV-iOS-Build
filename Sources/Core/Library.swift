@@ -242,6 +242,11 @@ struct Library: Codable, Sendable {
         return fallback(.vod)
     }
 
+    var homeFeed: Feed? {
+        guard let id = homeStation?.id.feedID else { return nil }
+        return feeds.first { $0.id == id }
+    }
+
     var liveStations: [Station] {
         feeds.flatMap { $0.stations(for: .live) }
     }
@@ -309,7 +314,7 @@ struct Library: Codable, Sendable {
     }
 
     @MainActor var warmUpCandidates: [Station] {
-        guard let id = homeStation?.id.feedID, let feed = feeds.first(where: { $0.id == id }) else { return [] }
+        guard let feed = homeFeed else { return [] }
         let jars = feed.stations(for: .vod).filter {
             $0.plugins != nil && $0.site?.plugin == .jar
                 && ($0.id == selection || ($0.canSearch && $0.site?.push != true))

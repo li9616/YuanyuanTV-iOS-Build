@@ -149,6 +149,7 @@ struct PlayerScreen: View {
             .frame(width: width, height: height)
             .rotationEffect(.degrees(rotate ? (windowIsWide ? -90 : 90) : 0))
             .position(x: size.width / 2, y: size.height / 2)
+            .persistentSystemOverlays(wide && UIDevice.current.userInterfaceIdiom == .phone ? .hidden : .automatic)
         }
         .interactiveDismissDisabled(layout.isLocked || panel != nil)
         .onChange(of: skip) {

@@ -156,15 +156,15 @@ struct StationPicker: View {
     @EnvironmentObject private var store: AppStore
 
     var body: some View {
+        let selected = store.library.homeStation
         Menu {
-            let selected = store.library.homeStation?.id
-            ForEach(store.library.feeds.filter { $0.supports(.vod) }) { feed in
+            if let feed = store.library.homeFeed {
                 Section(feed.name) {
                     ForEach(feed.stations(for: .vod)) { station in
                         Button {
                             store.change { $0.select(station.id) }
                         } label: {
-                            if station.id == selected {
+                            if station.id == selected?.id {
                                 Label(station.name, systemImage: "checkmark")
                             } else {
                                 Text(station.name)
@@ -176,7 +176,7 @@ struct StationPicker: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "square.stack.3d.up")
-                Text(store.library.homeStation?.name ?? "选择站点")
+                Text(selected?.name ?? "选择站点")
                     .font(.headline).lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down").font(.caption.bold())
             }
