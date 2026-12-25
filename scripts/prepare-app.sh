@@ -7,7 +7,7 @@ test "$(git rev-parse HEAD)" = "$(cat "$root/scripts/tvbox-revision")"
 bash "$root/scripts/prepare-mpv.sh"
 cp "$root/scripts/TVCore.Package.swift" Package.swift
 cp "$root/scripts/ScriptMirrors.swift" Sources/TVCore/
-for file in BoundedHTTPData CloudStreams EmbeddedJarHost PluginWarmUp Catalog DoubanCatalog Network PluginLocator PluginDownloads MPVPlayer MusicOnlineTTML; do
+for file in BoundedHTTPData CloudStreams EmbeddedJarHost PluginWarmUp Catalog DoubanCatalog Network PluginLocator PluginDownloads MPVPlayer MusicOnlineTTML NovelRuntime; do
   git show "HEAD:Sources/TVCore/$file.swift" > "Sources/TVCore/$file.swift"
 done
 patch -s -d Sources/TVCore -p1 < "$root/scripts/plugin-runtime.patch"

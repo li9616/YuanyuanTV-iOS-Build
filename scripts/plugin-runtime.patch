@@ -430,3 +430,20 @@
 +        values.append(contentsOf: ids)
 +        values.append(track.qqSongID ?? "")
          return values.map { "\($0.utf8.count):\($0)" }.joined()
+--- a/NovelRuntime.swift
++++ b/NovelRuntime.swift
+@@ -342,3 +342,3 @@
+             let semaphore = DispatchSemaphore(value: 0)
+-            nonisolated(unsafe) var reply = ""
++            let reply = Locked("")
+             Task { @MainActor in
+@@ -346,3 +346,3 @@
+                 let answer = await NovelWebView.run(options)
+-                reply = (try? JSONSerialization.data(withJSONObject: answer)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"failed":"The web view failed."}"#
++                reply.value = (try? JSONSerialization.data(withJSONObject: answer)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"failed":"The web view failed."}"#
+                 semaphore.signal()
+@@ -350,3 +350,3 @@
+             semaphore.wait()
+-            return .some(reply)
++            return .some(reply.value)
+             #else
