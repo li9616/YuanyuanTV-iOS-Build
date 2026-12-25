@@ -417,3 +417,16 @@
 +            }
 +        }
          let (data, response) = try await MetadataProxy.data(for: request, session: session)
+--- a/MusicOnlineTTML.swift
++++ b/MusicOnlineTTML.swift
+@@ -312,5 +312,8 @@
+         let ids = track.ids.sorted { $0.key.rawValue < $1.key.rawValue }.flatMap { [$0.key.rawValue, $0.value] }
+-        let values = [settings.template.isEmpty ? Self.api + "|repository-v1" : settings.template, platform?.rawValue ?? "", track.title,
++        var values: [String] = [settings.template.isEmpty ? Self.api + "|repository-v1" : settings.template, platform?.rawValue ?? "", track.title,
+                       track.album ?? "", track.tags.sorted().map(\.rawValue).joined(separator: ","), String(track.artists.count)]
+-            + track.artists.sorted() + [String(ids.count)] + ids + [track.qqSongID ?? ""]
++        values.append(contentsOf: track.artists.sorted())
++        values.append(String(ids.count))
++        values.append(contentsOf: ids)
++        values.append(track.qqSongID ?? "")
+         return values.map { "\($0.utf8.count):\($0)" }.joined()
