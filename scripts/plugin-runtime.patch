@@ -447,3 +447,20 @@
 -            return .some(reply)
 +            return .some(reply.value)
              #else
+--- a/SubtitleSearch.swift
++++ b/SubtitleSearch.swift
+@@ -81,8 +81,8 @@
+     public func results(_ hint: SubtitleHint, sources: [SubtitleSearchSource], within seconds: Double? = nil) async -> SubtitleSearchProgress {
+-        var last = SubtitleSearchProgress()
+-        await run(hint, sources: sources, within: seconds) { last = $0 }
+-        return last
+-    }
+-
+-    private func run(_ hint: SubtitleHint, sources: [SubtitleSearchSource], within limit: Double?, report: (SubtitleSearchProgress) -> Void) async {
++        let last = Locked(SubtitleSearchProgress())
++        await run(hint, sources: sources, within: seconds) { last.value = $0 }
++        return last.value
++    }
++
++    private func run(_ hint: SubtitleHint, sources: [SubtitleSearchSource], within limit: Double?, report: @Sendable (SubtitleSearchProgress) -> Void) async {
+         var policy = self.policy
