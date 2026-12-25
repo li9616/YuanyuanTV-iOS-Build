@@ -55,7 +55,8 @@ grep -q '^drive HEVC repackaged$' "$report"
 grep -q '^drive resumed with one opening range$' "$report"
 grep -q '^drive missing picture recovered$' "$report"
 grep -q '^automatic drive native recovery$' "$report"
-for step in 'native first frame' 'native seek frame' 'native lost picture muted' 'automatic mpv recovery' \
+for step in 'native first frame' 'native seek frame' 'native reconnect without plugin replay' \
+  'native lost picture muted' 'automatic mpv recovery' \
   'mpv seek frame' 'mpv lost picture muted' 'picture failure stopped' 'mpv drive frame' 'mpv HLS frame'; do
   grep -Fqx "$step" "$report"
 done

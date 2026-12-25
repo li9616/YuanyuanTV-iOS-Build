@@ -137,6 +137,8 @@ final class NavigationTests: XCTestCase {
             app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "续播", "00:08"))
                 .firstMatch)
         pauseAtEdge()
+        let clock = app.staticTexts["系统时间"]
+        XCTAssertFalse(clock.exists, "竖屏不应显示全屏时钟")
 
         // Enter in portrait so the detail poster cannot push the resume button off-screen.
         if landscape { XCUIDevice.shared.orientation = .landscapeLeft }
@@ -152,6 +154,33 @@ final class NavigationTests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.5)
         pauseAtEdge()
         XCTAssertGreaterThan(try elapsedSeconds(), held, "恢复播放后进度没有前进")
+
+        if landscape {
+            XCTAssertTrue(clock.waitForExistence(timeout: 5))
+            let next = app.buttons["下一集"]
+            XCTAssertEqual(next.frame.width, 56, accuracy: 1)
+            XCTAssertEqual(next.frame.height, 52, accuracy: 1)
+            let edge = next.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5))
+            if engine == "mpv" { edge.doubleTap() } else { edge.tap() }
+            XCTAssertTrue(pause.waitForExistence(timeout: 20), "切集后没有开始播放")
+            XCTAssertTrue(app.staticTexts["第2集"].exists, "下一集边缘点按未生效或连点跳集")
+
+            let stayPaused = engine == "mpv"
+            if stayPaused { pauseAtEdge() }
+            let before = try elapsedSeconds()
+            XCUIDevice.shared.press(.home)
+            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 3) || app.state == .runningBackgroundSuspended)
+            app.activate()
+            XCTAssertTrue((stayPaused ? play : pause).waitForExistence(timeout: 10))
+            let returned = try elapsedSeconds()
+            Thread.sleep(forTimeInterval: 1.5)
+            if stayPaused {
+                XCTAssertEqual(try elapsedSeconds(), before, "返回前台后意外取消暂停")
+            } else {
+                XCTAssertGreaterThan(try elapsedSeconds(), returned, "返回前台后进度没有前进")
+                pauseAtEdge()
+            }
+        }
 
         let close = app.buttons["关闭播放器"]
         XCTAssertTrue(close.isHittable, "返回按钮不可点击")

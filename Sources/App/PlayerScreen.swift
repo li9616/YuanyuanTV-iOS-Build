@@ -4,6 +4,7 @@ import SwiftUI
 import WebKit
 
 import struct TVCore.Channel
+import class TVCore.Diagnostics
 import struct TVCore.MPVTrack
 import struct TVCore.OpeningStart
 import enum TVCore.PlayerEngine
@@ -38,6 +39,7 @@ struct PlayerScreen: View {
     @EnvironmentObject private var orientation: PlaybackOrientation
     @State private var layout = PlaybackLayout()
     @State private var index: Int
+    @State private var lastAdvance: ContinuousClock.Instant?
     @State private var liveLine = 0
     @AppStorage("autoplayNext") private var autoplayNext = true
     @State private var offset: Double
@@ -68,6 +70,12 @@ struct PlayerScreen: View {
     @State private var volume = 1.0
     @State private var foreground = false
     @State private var resumeAfterBackground = false
+    @State private var pausedByViewer = false
+    @State private var resumeBegan: ContinuousClock.Instant?
+    @State private var recovery = Opening.Recovery.initial
+    @State private var pendingReconnect = false
+    @State private var directURL: URL?
+    @State private var requestedAt = ContinuousClock.now
     @State private var missingPosition: Double?
     @State private var checkAfterSeek = false
     @State private var player: AVPlayer?
@@ -152,6 +160,7 @@ struct PlayerScreen: View {
             .persistentSystemOverlays(wide && UIDevice.current.userInterfaceIdiom == .phone ? .hidden : .automatic)
         }
         .interactiveDismissDisabled(layout.isLocked || panel != nil)
+        .sensoryFeedback(.selection, trigger: index)
         .onChange(of: skip) {
             if let listingID { skip.save(for: listingID) }
         }
@@ -195,19 +204,27 @@ struct PlayerScreen: View {
         .onChange(of: scenePhase, initial: true) { _, state in
             foreground = state == .active
             if !foreground {
-                invalidateFrame()
                 if state == .background {
+                    invalidateFrame()
+                    if compatibility != nil { firstPicture.displayed = false }
+                    resumeBegan = nil
                     resumeAfterEditing = false
-                    resumeAfterBackground = playbackStatus != .paused
+                    resumeAfterBackground = !pausedByViewer && panel != .skip
                     setPaused(true)
                     save()
                     if compatibility == nil { cancelSeek() }
+                } else {
+                    mute()
                 }
             } else {
                 defer { resumeAfterBackground = false }
-                if case .loading(.buffering) = phase, !seeking {
+                if pendingReconnect, !pausedByViewer, panel != .skip {
+                    reconnect()
+                } else if case .loading(.buffering) = phase, !seeking {
                     if player?.currentItem?.status == .readyToPlay || compatibility != nil { setPaused(false) }
                 } else if resumeAfterBackground, case .playing = phase, panel != .skip {
+                    resumeBegan = .now
+                    try? AVAudioSession.sharedInstance().setActive(true)
                     setPaused(false)
                 }
             }
@@ -253,7 +270,7 @@ struct PlayerScreen: View {
                     firstPicture.displayed = ready
                     if !ready, firstPicture.waiting, !player.isExternalPlaybackActive { losePicture() }
                 }
-                .task { await monitorPicture(item, on: player) }
+                .task(id: foreground) { if foreground { await monitorPicture(item, on: player) } }
                 .onReceive(
                     player.publisher(for: \.isExternalPlaybackActive, options: [.new]).receive(on: DispatchQueue.main)
                 ) { external in
@@ -283,7 +300,7 @@ struct PlayerScreen: View {
                 CompatibilitySurface(session: compatibility)
                     .id(ObjectIdentifier(compatibility))
                     .ignoresSafeArea(edges: wide ? .all : [])
-                    .task { await monitorCompatibility(compatibility) }
+                    .task(id: foreground) { if foreground { await monitorCompatibility(compatibility) } }
             }
             switch phase {
             case .web(let url):
@@ -293,7 +310,10 @@ struct PlayerScreen: View {
                     HStack {
                         Link("用浏览器打开", destination: url).font(.subheadline)
                         Spacer()
-                        if wide { episodeButtons }
+                        if wide {
+                            nextButton
+                            episodePickerButton
+                        }
                         rotateButton(windowIsWide: windowIsWide)
                     }
                     .padding(.horizontal)
@@ -322,6 +342,7 @@ struct PlayerScreen: View {
                         timeline: timeline, target: seeks.target,
                         paused: playbackStatus == .paused, wide: wide,
                         header: header(wide: wide, windowIsWide: windowIsWide),
+                        next: nextButton,
                         tools: tools(wide: wide, windowIsWide: windowIsWide),
                         togglePlayback: togglePlayback, seek: seek
                     )
@@ -334,9 +355,9 @@ struct PlayerScreen: View {
                         session: plugin, item: player?.currentItem, compatibility: compatibility,
                         target: seeks.target, waitingForPicture: firstPicture.waiting
                     ) {
-                        let pending = seeks.target
+                        let destination = seeks.target
                         select(index)
-                        if let pending { offset = pending }
+                        if let destination { offset = destination }
                     }
                     .id(request)
                 }
@@ -348,7 +369,10 @@ struct PlayerScreen: View {
                     Spacer(minLength: 0)
                     HStack {
                         Spacer()
-                        if wide { episodeButtons }
+                        if wide {
+                            nextButton
+                            episodePickerButton
+                        }
                         rotateButton(windowIsWide: windowIsWide)
                     }
                     .padding(.horizontal, 8)
@@ -365,6 +389,9 @@ struct PlayerScreen: View {
         switch phase {
         case .loading(let stage):
             VStack(spacing: 8) {
+                if lastAdvance != nil, recovery == .initial, automaticFallback == nil, queue.indices.contains(index) {
+                    Text("正在切换到 \(queue[index])").font(.headline).lineLimit(1)
+                }
                 if stage == .buffering, let item = player?.currentItem {
                     Color.clear.frame(height: 0)
                         .onReceive(
@@ -460,7 +487,7 @@ struct PlayerScreen: View {
                         if let audioTracks { trackPicker("音轨", group: audioTracks, item: item) }
                         if let subtitles { trackPicker("字幕", group: subtitles, item: item) }
                     } label: {
-                        Image(systemName: "captions.bubble").frame(width: 44, height: 44)
+                        Image(systemName: "captions.bubble").frame(width: 44, height: 44).contentShape(Rectangle())
                     }
                     .accessibilityLabel("音轨和字幕")
                 }
@@ -478,7 +505,7 @@ struct PlayerScreen: View {
                         Text(compatibility == nil ? "当前使用 AVPlayer" : "当前使用 mpv")
                     }
                 } label: {
-                    Image(systemName: "gearshape").frame(width: 44, height: 44)
+                    Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("播放内核")
                 .accessibilityValue(activeEngineName)
@@ -487,10 +514,20 @@ struct PlayerScreen: View {
                 Button {
                     layout.lock(windowIsWide: windowIsWide)
                 } label: {
-                    Image(systemName: "lock.open").frame(width: 44, height: 44)
+                    Image(systemName: "lock.open").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("锁定播放")
                 .accessibilityHint("锁定当前方向和触摸操作，点解锁恢复")
+            }
+            if wide {
+                TimelineView(.everyMinute) { context in
+                    Text(context.date, style: .time)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .fixedSize()
+                        .accessibilityLabel("系统时间")
+                        .accessibilityValue(Text(context.date, style: .time))
+                }
+                .padding(.trailing, 6)
             }
         }
         .foregroundStyle(.white)
@@ -526,7 +563,7 @@ struct PlayerScreen: View {
                     }
                 }
             } label: {
-                Image(systemName: "captions.bubble").frame(width: 44, height: 44)
+                Image(systemName: "captions.bubble").frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel("音轨和字幕")
         }
@@ -552,35 +589,43 @@ struct PlayerScreen: View {
             layout.toggleLandscape(windowIsWide: windowIsWide)
         } label: {
             if layout.forcedWide != nil {
-                Text("自动").font(.subheadline.bold()).frame(width: 44, height: 44)
+                Text("自动").font(.subheadline.bold()).frame(width: 44, height: 44).contentShape(Rectangle())
             } else {
                 Image(systemName: wide ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                     .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
         }
         .accessibilityLabel(layout.forcedWide != nil ? "恢复自动旋转" : (wide ? "切换竖屏" : "切换横屏"))
     }
 
-    @ViewBuilder private var episodeButtons: some View {
-        if queue.count > 1 {
-            if index + 1 < queue.count {
-                Button {
-                    select(index + 1)
-                } label: {
-                    Image(systemName: "forward.end.fill").frame(width: 44, height: 44)
-                }
-                .accessibilityLabel(isLive ? "下一台" : "下一集")
+    @ViewBuilder private var nextButton: some View {
+        if index + 1 < queue.count {
+            Button {
+                if let lastAdvance, lastAdvance.duration(to: .now) < .milliseconds(600) { return }
+                select(index + 1)
+            } label: {
+                Image(systemName: "forward.end.fill")
+                    .font(.title2).frame(width: 56, height: 52)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel(isLive ? "下一台" : "下一集")
+        }
+    }
+
+    @ViewBuilder private var episodePickerButton: some View {
+        if queue.count > 1 {
             Button {
                 panel = .episodes
             } label: {
                 Text(isLive ? "频道" : "选集").font(.subheadline.bold()).frame(minWidth: 48, minHeight: 44)
+                    .contentShape(Rectangle())
             }
         }
     }
 
     private func tools(wide: Bool, windowIsWide: Bool) -> some View {
-        HStack(spacing: 2) {
+        HStack(spacing: wide ? 6 : 2) {
             if timeline != nil {
                 Menu {
                     Picker("播放速度", selection: $speed) {
@@ -591,6 +636,7 @@ struct PlayerScreen: View {
                 } label: {
                     Text(speed == 1 ? "倍速" : String(format: "%g×", speed))
                         .font(.subheadline.bold()).frame(minWidth: 50, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("播放速度")
                 .accessibilityValue(String(format: "%g 倍", speed))
@@ -599,10 +645,11 @@ struct PlayerScreen: View {
                 if timeline != nil {
                     Button(action: editSkip) {
                         Text("片头片尾").font(.subheadline.bold()).frame(minWidth: 74, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .disabled(!canEdit)
                 }
-                episodeButtons
+                episodePickerButton
             }
             rotateButton(windowIsWide: windowIsWide)
         }
@@ -672,17 +719,30 @@ struct PlayerScreen: View {
     }
 
     private func setPaused(_ paused: Bool) {
+        if !paused, pendingReconnect { return reconnect() }
         if !paused, compatibility != nil, airPlayActive, switchToSystemPlayer() { return }
-        if paused { player?.pause() } else { player?.play() }
+        if paused {
+            player?.pause()
+        } else if let player, let item = player.currentItem, item.status == .readyToPlay,
+            !item.isPlaybackBufferEmpty, !isLive, duration > 0,
+            SeekResume.shouldPlay(ahead: bufferAhead(item), remaining: duration - position)
+        {
+            player.playImmediately(atRate: speed)
+        } else {
+            player?.play()
+        }
         compatibility?.setPaused(paused)
     }
 
     private func togglePlayback() {
         if playbackStatus != .paused {
+            pausedByViewer = true
+            resumeBegan = nil
             setPaused(true)
         } else if let timeline, position >= timeline.duration, seeks.target == nil {
             finish()
         } else if foreground {
+            pausedByViewer = false
             setPaused(false)
         }
     }
@@ -775,18 +835,49 @@ struct PlayerScreen: View {
         if let end, position >= end { finish() } else { setPaused(false) }
     }
 
-    private func select(_ next: Int, recovering: PlayerEngine? = nil) {
+    private func reconnect() {
+        guard request != nil else { return }
+        guard foreground, !pausedByViewer, panel != .skip else {
+            pendingReconnect = true
+            return
+        }
+        guard let attempt = recovery.next(canRefresh: directURL != nil),
+            plugin != nil || directURL?.isFileURL == false
+        else { return fail(OpeningFailure.source.rawValue) }
+        let destination = seeks.target
+        measure(attempt == .reuse ? "开始原线路重连" : "开始刷新播放地址")
+        select(index, reconnect: attempt)
+        if let destination { offset = destination }
+    }
+
+    private func select(
+        _ next: Int, recovering: PlayerEngine? = nil, reconnect: Opening.Recovery = .initial
+    ) {
         guard queue.indices.contains(next) else { return }
-        stop(keepingSource: recovering != nil)
+        stop(keepingSource: recovering != nil || reconnect == .reuse)
+        pausedByViewer = false
+        recovery = reconnect
+        requestedAt = .now
         if next != index {
+            lastAdvance = .now
             offset = 0
             liveLine = 0
+        } else {
+            lastAdvance = nil
         }
         index = next
-        automaticFallback = recovering
-        fallback = nil
-        phase = .loading(recovering != nil ? .switching : .resolving)
+        if reconnect == .initial { automaticFallback = recovering }
+        if reconnect != .reuse { fallback = nil }
+        phase = .loading(reconnect == .reuse ? .reconnecting : recovering != nil ? .switching : .resolving)
         request = UUID()
+    }
+
+    private func measure(_ stage: String, since start: ContinuousClock.Instant? = nil) {
+        let elapsed = start.map { " \(Int($0.duration(to: .now) / .milliseconds(1))) ms" } ?? ""
+        let ahead = max(0, buffered - position)
+        let name = compatibility != nil ? "mpv" : player != nil ? "AVPlayer" : engine.title
+        let seconds = String(format: "%.1f", ahead)
+        Diagnostics.shared.record(.info, "playback.timing", "\(name) · \(stage)\(elapsed) · 缓冲 \(seconds) 秒")
     }
 
     private func mute() {
@@ -827,7 +918,13 @@ struct PlayerScreen: View {
             return
         }
         if missingPosition != nil { missingPosition = nil }
+        if let resumeBegan {
+            measure("前台恢复", since: resumeBegan)
+            self.resumeBegan = nil
+        }
         guard case .loading(.buffering) = phase else { return }
+        measure("首帧等待", since: openingBegan)
+        measure(recovery == .initial ? "起播总计" : "重连总计", since: requestedAt)
         if shortBuffer { player?.currentItem?.preferredForwardBufferDuration = 0 }
         openingPace = nil
         #if DEBUG && targetEnvironment(simulator)
@@ -957,11 +1054,22 @@ struct PlayerScreen: View {
 
     private func watchOpening(_ token: UUID) async {
         var opening = Opening(.resolving)
+        var connection = Opening.Connection(attempt: recovery)
         var began = openingBegan
         while !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             guard request == token else { return }
             if case .playing = phase {
+                let active = foreground && !pausedByViewer && !seeking && seeks.target == nil && panel != .skip
+                let waiting =
+                    active && playbackStatus == .waitingToPlayAtSpecifiedRate
+                    && (plugin != nil || directURL?.isFileURL == false)
+                let stalled = connection.sample(
+                    waiting: waiting, playing: active && playbackStatus == .playing && firstPicture.ready,
+                    bytes: waiting ? compatibility?.receivedBytes ?? plugin?.receivedBytes ?? 0 : 0,
+                    ahead: waiting ? max(0, buffered - position) : 0)
+                if recovery != connection.attempt { recovery = connection.attempt }
+                if stalled, recovery.next(canRefresh: directURL != nil) != nil { return reconnect() }
                 checkMissingPicture()
                 continue
             }
@@ -993,6 +1101,7 @@ struct PlayerScreen: View {
                 active: foreground && !waitingForDriveLogin,
                 preparing: stage == .resolving && station?.preparingPlugin == true)
             {
+                if recovery == .reuse, directURL != nil { return reconnect() }
                 let text = stage == .buffering ? openingText : stage.rawValue
                 fail("\(text)超时，请重试或返回详情页切换线路。")
                 return
@@ -1041,19 +1150,25 @@ struct PlayerScreen: View {
         guard queue.indices.contains(index) else { return fail("没有可播放的剧集。") }
         do {
             // Repeating a plugin play request may create another transfer in the user's drive.
-            if automaticFallback != nil, let plugin {
+            if recovery == .reuse || automaticFallback != nil, let plugin {
                 return try await playPlugin(plugin, token: currentRequest)
+            }
+            if recovery == .reuse, let directURL {
+                return try await startNative(AVPlayerItem(url: directURL))
             }
             let target = try await resolve(index, liveLine)
             guard !Task.isCancelled, request == currentRequest else {
                 if case .plugin(let channel) = target { PluginPlayback.release(channel.url) }
                 return
             }
+            measure("解析地址", since: requestedAt)
+            openingBegan = .now
             switch target {
             case .web(let page):
                 phase = .web(page)
                 return
             case .media(let stream, let page):
+                directURL = stream
                 fallback = page
                 let drive = !stream.isFileURL && Opening.isDriveLine(lineName)
                 if (automaticFallback ?? engine).usesMPV(drive: drive, live: isLive, airPlay: airPlayActive) {
@@ -1081,7 +1196,7 @@ struct PlayerScreen: View {
     }
 
     private func playPlugin(_ session: PluginPlayback, token: UUID) async throws {
-        if automaticFallback == nil {
+        if automaticFallback == nil, recovery != .reuse {
             phase = .loading(session.isPlaylist ? .playlist : .preparing)
             // A generic plugin proxy may only become a drive stream after resolution.
             try await session.resolveSource()
@@ -1089,8 +1204,10 @@ struct PlayerScreen: View {
         }
         let drive = session.isDrive || Opening.isDriveLine(lineName)
         if (automaticFallback ?? engine).usesMPV(drive: drive, live: isLive, airPlay: airPlayActive) {
-            return try await prepareCompatibility(session, token: token, reusing: automaticFallback == .mpv)
+            return try await prepareCompatibility(
+                session, token: token, reusing: recovery == .reuse || automaticFallback == .mpv)
         }
+        if recovery == .reuse { return try await startNative(session.reconnect()) }
         let item = try await session.prepare()
         guard !Task.isCancelled, request == token else {
             session.stop()
@@ -1100,6 +1217,7 @@ struct PlayerScreen: View {
     }
 
     private func startNative(_ item: AVPlayerItem) async throws {
+        measure("准备视频", since: recovery == .reuse || automaticFallback != nil ? requestedAt : openingBegan)
         beginBuffering(item)
         let activePlayer = AVPlayer(playerItem: item)
         activePlayer.isMuted = true
@@ -1134,6 +1252,7 @@ struct PlayerScreen: View {
     }
 
     private func startCompatibility(_ input: CompatibilityPlayer.Input) throws {
+        measure("准备视频", since: recovery == .reuse || automaticFallback != nil ? requestedAt : openingBegan)
         let session = CompatibilityPlayer()
         firstPicture = Opening.Picture()
         resumeChecked = false
@@ -1162,6 +1281,8 @@ struct PlayerScreen: View {
         }
         switch event {
         case .failed:
+            if case .playing = phase { return reconnect() }
+            if recovery == .reuse, directURL != nil { return reconnect() }
             if case .loading = phase, switchToSystemPlayer() { return }
             return fail("兼容内核无法播放此视频，已停止。请检查线路或切换内核。")
         case .finished:
@@ -1226,7 +1347,7 @@ struct PlayerScreen: View {
         var item = item
         while !Task.isCancelled {
             // Ask for the saved keyframe before the player buffers the beginning of the file.
-            let early = skip.earlyResume(offset)
+            let early = skip.earlyResume(offset, exact: recovery != .initial)
             if let early {
                 openingText = "恢复播放进度"
                 activePlayer.seek(
@@ -1248,6 +1369,10 @@ struct PlayerScreen: View {
                     if issue == .picture && (firstPicture.ready || activePlayer.isExternalPlaybackActive) { continue }
                     let reason: OpeningFailure = Self.isDecodeError(item.error) ? .decoder : issue
                     mute()
+                    if reason == .source {
+                        if case .playing = phase { return reconnect() }
+                        if recovery == .reuse, directURL != nil { return reconnect() }
+                    }
                     activePlayer.pause()
                     guard case .loading = phase, let plugin else { return nativeFailure(reason) }
                     phase = .loading(plugin.canSwitchPlaylist || reason != .source ? .switching : .preparing)
@@ -1322,6 +1447,7 @@ struct PlayerScreen: View {
     }
 
     private func fail(_ message: String) {
+        measure("播放失败")
         #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-testLocalPlugins") {
                 PlaybackProbe.report("player error \(message)")
@@ -1340,6 +1466,8 @@ struct PlayerScreen: View {
         panel = nil
         resumeAfterEditing = false
         resumeAfterBackground = false
+        pendingReconnect = false
+        resumeBegan = nil
         seeking = false
         checkAfterSeek = false
         missingPosition = nil
@@ -1357,6 +1485,7 @@ struct PlayerScreen: View {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         if !keepingSource {
+            directURL = nil
             plugin?.stop()
             plugin = nil
         }

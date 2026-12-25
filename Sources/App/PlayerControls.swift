@@ -49,7 +49,7 @@ struct PlayerRoutePicker: UIViewRepresentable {
 }
 
 @MainActor
-struct PlayerControls<Header: View, Tools: View>: View {
+struct PlayerControls<Header: View, Next: View, Tools: View>: View {
     let position: () -> Double
     let buffered: () -> Double
     let holdSpeed: (Bool) -> Void
@@ -60,6 +60,7 @@ struct PlayerControls<Header: View, Tools: View>: View {
     let paused: Bool
     let wide: Bool
     let header: Header
+    let next: Next
     let tools: Tools
     let togglePlayback: () -> Void
     let seek: (Double) -> Void
@@ -270,23 +271,26 @@ struct PlayerControls<Header: View, Tools: View>: View {
     }
 
     private var transport: some View {
-        // Only the visible time display ticks. The episode list never subscribes to the clock.
-        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-            let seconds = preview ?? current
-            VStack(spacing: 0) {
-                if let timeline { scrubber(timeline, seconds: seconds) }
-                HStack(spacing: 4) {
-                    Button {
-                        togglePlayback()
-                        reveal()
-                    } label: {
-                        Image(systemName: paused ? "play.fill" : "pause.fill")
-                            .font(.title3).frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(paused ? "播放" : "暂停")
+        VStack(spacing: 0) {
+            if let timeline {
+                TimelineView(.animation(minimumInterval: 0.25, paused: paused || scenePhase != .active)) { _ in
+                    scrubber(timeline, seconds: preview ?? current)
+                }
+            }
+            HStack(spacing: 4) {
+                Button {
+                    togglePlayback()
+                    reveal()
+                } label: {
+                    Image(systemName: paused ? "play.fill" : "pause.fill")
+                        .font(.title3).frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(paused ? "播放" : "暂停")
+                if wide { next }
+                TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                     HStack(spacing: 4) {
-                        Text(seconds.playTime)
+                        Text((preview ?? current).playTime)
                         if let timeline {
                             Text("/ \(timeline.duration.playTime)").foregroundStyle(.white.opacity(0.72))
                         }
@@ -294,11 +298,11 @@ struct PlayerControls<Header: View, Tools: View>: View {
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .lineLimit(1).minimumScaleFactor(0.72)
                     .accessibilityElement(children: .combine)
-                    Spacer(minLength: 0)
-                    tools
                 }
-                .padding(.horizontal, 6)
+                Spacer(minLength: 0)
+                tools
             }
+            .padding(.horizontal, 6)
         }
     }
 
@@ -321,6 +325,10 @@ struct PlayerControls<Header: View, Tools: View>: View {
                     .offset(x: played - diameter / 2)
             }
             .frame(height: 44)
+            .animation(
+                paused || dragging || target != nil || reduceMotion ? nil : .linear(duration: 0.25),
+                value: played
+            )
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)

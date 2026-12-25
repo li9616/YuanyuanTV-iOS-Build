@@ -295,6 +295,11 @@ final class PluginPlayback {
         return item
     }
 
+    func reconnect() throws -> AVPlayerItem {
+        try checkActive()
+        return try makeItem(mimeType: isPlaylist && output == source ? MediaSniff.Kind.hlsPlaylist.mimeType : nil)
+    }
+
     /// Only an opening failure may replace the item. A failed retry returns control to the viewer.
     func retry(_ error: Error?, decoding: Bool = false) async throws -> AVPlayerItem? {
         guard !retried else { return nil }

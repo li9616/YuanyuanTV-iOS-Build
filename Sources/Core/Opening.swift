@@ -47,7 +47,39 @@ struct Opening {
         case preparing = "准备视频"
         case playlist = "获取播放列表"
         case switching = "切换备用播放方式"
+        case reconnecting = "正在重新连接原线路"
         case buffering = "打开视频"
+    }
+
+    enum Recovery {
+        case initial, reuse, refresh
+
+        func next(canRefresh: Bool) -> Self? {
+            switch self {
+            case .initial: return .reuse
+            case .reuse: return canRefresh ? .refresh : nil
+            case .refresh: return nil
+            }
+        }
+    }
+
+    struct Connection {
+        private(set) var attempt: Recovery
+        private var stall = Opening(.buffering)
+        private var steady = 0
+
+        init(attempt: Recovery = .initial) { self.attempt = attempt }
+
+        mutating func sample(waiting: Bool, playing: Bool, bytes: Int64, ahead: Double) -> Bool {
+            // A single decoded frame after a reconnect must not allow an endless retry loop.
+            steady = playing ? steady + 1 : 0
+            if steady == 15 { attempt = .initial }
+            guard waiting else {
+                stall = Opening(.buffering)
+                return false
+            }
+            return stall.stalled(active: true, bytes: bytes, buffered: ahead)
+        }
     }
 
     static func isPlaylistProxy(_ url: URL) -> Bool {

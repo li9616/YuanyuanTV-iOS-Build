@@ -10,6 +10,8 @@ final class PlaybackSkipTests: XCTestCase {
         XCTAssertNil(skip.earlyResume(30))
         XCTAssertNil(skip.earlyResume(75))
         XCTAssertEqual(skip.earlyResume(78)?.tolerance, 3)
+        XCTAssertEqual(skip.earlyResume(300, exact: true)?.tolerance, 0)
+        XCTAssertFalse(skip.earlyResume(300, exact: true)?.landed(at: 299, target: 300) == true)
         XCTAssertFalse(PlaybackSkip().earlyResume(3)?.landed(at: 0, target: 3) == true)
         let early = skip.earlyResume(300)
         XCTAssertTrue(early?.landed(at: 299, target: 300) == true)

@@ -5,6 +5,27 @@ import XCTest
 final class OpeningTests: XCTestCase {
     private let bridge = "http://127.0.0.1:9978/5F564D04-F088-49CF-8E0F-AD00DABC42C1/media?"
 
+    func testReconnectionReusesTheSourceBeforeRefreshingAndNeverReplaysAPlugin() {
+        XCTAssertEqual(Opening.Recovery.initial.next(canRefresh: true), .reuse)
+        XCTAssertEqual(Opening.Recovery.initial.next(canRefresh: false), .reuse)
+        XCTAssertEqual(Opening.Recovery.reuse.next(canRefresh: true), .refresh)
+        XCTAssertNil(Opening.Recovery.reuse.next(canRefresh: false))
+        XCTAssertNil(Opening.Recovery.refresh.next(canRefresh: true))
+    }
+
+    func testOnlyStalledForegroundPlaybackSpendsTheReconnectBudget() {
+        var recovery = Opening.Connection()
+        for _ in 0..<30 { XCTAssertFalse(recovery.sample(waiting: false, playing: false, bytes: 0, ahead: 0)) }
+        for i in 1...10 { XCTAssertFalse(recovery.sample(waiting: true, playing: false, bytes: 0, ahead: Double(i))) }
+        for _ in 0..<5 { XCTAssertFalse(recovery.sample(waiting: true, playing: false, bytes: 0, ahead: 10)) }
+        XCTAssertTrue(recovery.sample(waiting: true, playing: false, bytes: 0, ahead: 10))
+        recovery = Opening.Connection(attempt: .reuse)
+        for _ in 0..<14 { _ = recovery.sample(waiting: false, playing: true, bytes: 0, ahead: 0) }
+        XCTAssertNil(recovery.attempt.next(canRefresh: false))
+        _ = recovery.sample(waiting: false, playing: true, bytes: 0, ahead: 0)
+        XCTAssertEqual(recovery.attempt.next(canRefresh: false), .reuse)
+    }
+
     func testPlaybackWaitsForBothTheVideoCheckAndTheCurrentPicture() {
         var picture = Opening.Picture()
         XCTAssertFalse(picture.ready)

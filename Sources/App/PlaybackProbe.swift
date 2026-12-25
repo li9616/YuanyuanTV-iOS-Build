@@ -547,12 +547,29 @@
             try await waitForPlayer("native first frame") {
                 playerSurface?.video.isReadyForDisplay == true && playerSurface?.video.player?.isMuted == false
             }
-            guard let surface = playerSurface, let player = surface.video.player else { throw MediaError("no layer") }
+            guard let original = playerSurface?.video.player else { throw MediaError("no layer") }
             seekRequest.send(5)
-            guard player.isMuted else { throw MediaError("native seek left sound on") }
+            guard original.isMuted else { throw MediaError("native seek left sound on") }
             try await waitForPlayer("native seek frame") {
-                !player.isMuted && surface.video.isReadyForDisplay && (4.5...8).contains(player.currentTime().seconds)
+                !original.isMuted && playerSurface?.video.isReadyForDisplay == true
+                    && (4.5...8).contains(original.currentTime().seconds)
             }
+            let interruptedAt = original.currentTime().seconds
+            NotificationCenter.default.post(
+                name: AVPlayerItem.failedToPlayToEndTimeNotification, object: original.currentItem)
+            try await waitForPlayer("native reconnect without plugin replay") {
+                guard let replacement = playerSurface?.video.player, replacement !== original,
+                    playerSurface?.video.isReadyForDisplay == true, !replacement.isMuted
+                else { return false }
+                guard opens == 1, original.isMuted, original.currentItem == nil,
+                    abs(replacement.currentTime().seconds - interruptedAt) < 2
+                else { throw MediaError("reconnect repeated resolution or lost position") }
+                return true
+            }
+            let log = await Diagnostics.shared.snapshot()
+            guard log.entries.contains(where: { $0.category == "playback.timing" && $0.message.contains("重连总计") })
+            else { throw MediaError("missing reconnect timing") }
+            guard let surface = playerSurface, let player = surface.video.player else { throw MediaError("no layer") }
             let time = player.currentTime().seconds
             // Lose the actual display while the player clock is running, after opening has completed.
             surface.video.player = nil

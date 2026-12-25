@@ -10,6 +10,7 @@ struct BufferingNotice: View {
     let waitingForPicture: Bool
     let reconnect: () -> Void
     @Environment(\.scenePhase) private var scenePhase
+    @State private var visible = false
     @State private var slow = false
 
     var body: some View {
@@ -31,9 +32,14 @@ struct BufferingNotice: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
         .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
+        .opacity(visible || target != nil ? 1 : 0)
         .task(id: scenePhase) {
+            visible = false
+            slow = false
             guard scenePhase == .active else { return }
-            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            visible = true
+            do { try await Task.sleep(for: .milliseconds(9650)) } catch { return }
             slow = true
         }
     }

@@ -27,9 +27,9 @@ struct PlaybackSkip: Equatable, Sendable {
         }
     }
 
-    func earlyResume(_ seconds: Double) -> EarlyResume? {
+    func earlyResume(_ seconds: Double, exact: Bool = false) -> EarlyResume? {
         guard seconds.isFinite, seconds > Double(opening) else { return nil }
-        return EarlyResume(seconds: seconds, tolerance: min(5, seconds / 3, seconds - Double(opening)))
+        return EarlyResume(seconds: seconds, tolerance: exact ? 0 : min(5, seconds / 3, seconds - Double(opening)))
     }
 
     func end(duration: Double) -> Double? {

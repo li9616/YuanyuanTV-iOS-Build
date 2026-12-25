@@ -1,5 +1,7 @@
 import SwiftUI
 
+import class TVCore.Diagnostics
+import struct TVCore.LogEntry
 import enum TVCore.PlayerEngine
 
 struct EnginePicker: View {
@@ -46,6 +48,11 @@ struct SettingsView: View {
             Section {
                 EnginePicker(engine: $engine)
                 Toggle(isOn: $autoplayNext) { Label("自动播放下一集", systemImage: "forward.end.fill") }
+                NavigationLink {
+                    PlaybackTimings()
+                } label: {
+                    Label("播放耗时", systemImage: "stopwatch")
+                }
             } header: {
                 Text("播放")
             } footer: {
@@ -117,6 +124,28 @@ struct SettingsView: View {
                 remaining > 0
                 ? "仍有 \(size(remaining)) 缓存，可稍后再试。" : (before > 0 ? "已清理 \(size(before)) 缓存。" : "已清理内存缓存。")
             clearing = false
+        }
+    }
+}
+
+private struct PlaybackTimings: View {
+    @State private var entries: [LogEntry] = []
+
+    var body: some View {
+        List(entries) { entry in
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.message).font(.subheadline.monospacedDigit())
+                Text(entry.date, format: .dateTime.hour().minute().second())
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .overlay {
+            if entries.isEmpty { ContentUnavailableView("本次使用还没有播放记录", systemImage: "stopwatch") }
+        }
+        .navigationTitle("播放耗时")
+        .task {
+            let log = await Diagnostics.shared.snapshot()
+            entries = log.entries.filter { $0.category == "playback.timing" }.reversed()
         }
     }
 }
