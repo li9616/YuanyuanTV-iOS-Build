@@ -9,6 +9,7 @@ enum PanSearch {
         ("aliyun", "阿里", ["www.alipan.com", "www.aliyundrive.com", "alipan.com", "aliyundrive.com"]),
     ]
     private static let prefix = "yy-pan:"
+    private static let folderLimit = 256 * 1024
 
     private struct Share: Codable {
         let url: String
@@ -25,8 +26,9 @@ enum PanSearch {
     }
 
     static func request(_ keyword: String, base: URL) throws -> URL {
+        let endpoint = base.path.hasSuffix("/api/search") ? base : base.appendingPathComponent("api/search")
         guard Catalog.webURL(base.absoluteString) != nil, base.query == nil, base.fragment == nil,
-            var parts = URLComponents(url: base.appendingPathComponent("api/search"), resolvingAgainstBaseURL: false)
+            var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
         else { throw MediaError("网盘搜索地址无效。") }
         parts.queryItems = [
             URLQueryItem(name: "kw", value: keyword),
@@ -47,13 +49,12 @@ enum PanSearch {
         for (key, name, hosts) in drives {
             var seen = Set<String>()
             let shares = (answer.data.mergedByType[key] ?? []).filter {
-                guard let url = Catalog.webURL($0.url), let host = url.host?.lowercased(),
-                    hosts.contains(host), url.port == nil
-                else { return false }
-                return seen.insert($0.url).inserted
+                valid($0, hosts: hosts) && seen.insert($0.url).inserted
             }
             if shares.isEmpty { continue }
-            let id = prefix + String(decoding: try JSONEncoder().encode(shares), as: UTF8.self)
+            let payload = try JSONEncoder().encode(shares)
+            guard payload.count <= folderLimit else { throw MediaError("网盘分享列表过大。") }
+            let id = prefix + String(decoding: payload, as: UTF8.self)
             let poster = shares.lazy.compactMap { image($0) }.first
             folders.append(
                 Movie(
@@ -68,7 +69,11 @@ enum PanSearch {
 
     static func folder(_ id: String) throws -> Page? {
         guard id.hasPrefix(prefix) else { return nil }
-        let shares = try JSONDecoder().decode([Share].self, from: Data(id.dropFirst(prefix.count).utf8))
+        let payload = id.dropFirst(prefix.count).utf8
+        guard payload.count <= folderLimit else { throw MediaError("网盘分享列表过大。") }
+        let shares = try JSONDecoder().decode([Share].self, from: Data(payload))
+        guard !shares.isEmpty, drives.contains(where: { drive in shares.allSatisfy { valid($0, hosts: drive.2) } })
+        else { throw MediaError("请重新搜索此网盘分享。") }
         let movies = shares.map { item in
             let title = item.note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return Movie(
@@ -76,6 +81,14 @@ enum PanSearch {
                 poster: image(item), remark: "", summary: "", lines: [])
         }
         return Page(movies: movies, categories: [], hasMore: false)
+    }
+
+    private static func valid(_ item: Share, hosts: [String]) -> Bool {
+        guard item.url.utf8.count <= 8192, let url = Catalog.webURL(item.url),
+            let host = url.host?.lowercased(), hosts.contains(host), url.port == nil
+        else { return false }
+        return (url.path.hasPrefix("/s/") && url.path.count > 3)
+            || (hosts.contains("pan.baidu.com") && ["/share/init", "/share/link"].contains(url.path))
     }
 
     private static func image(_ share: Share) -> URL? {

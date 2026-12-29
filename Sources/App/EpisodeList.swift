@@ -1,16 +1,51 @@
 import SwiftUI
 
-struct EpisodeList: View {
-    let titles: [String]
-    let selected: Int?
-    let choose: (Int) -> Void
-    @State private var browsing: Int?
+struct EpisodeOrder: View {
+    @Binding var reversed: Bool
 
     var body: some View {
-        let pages = EpisodePages(count: titles.count)
-        let range = pages.range(containing: browsing ?? selected ?? 0)
+        Button {
+            reversed.toggle()
+        } label: {
+            Label(reversed ? "倒序" : "正序", systemImage: "arrow.up.arrow.down")
+                .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+        }
+        .accessibilityHint(reversed ? "切换到正序" : "切换到倒序")
+    }
+}
+
+struct EpisodeList: View {
+    let groups: EpisodeGroups
+    let selected: Int?
+    var reversed = false
+    let choose: (Int) -> Void
+    @State private var browsing: Int?
+    @State private var season: Int?
+
+    var body: some View {
+        let titles = groups.titles
+        let order = groups.indices(season: season, reversed: reversed)
+        let pages = EpisodePages(count: order.count)
+        let current = selected.flatMap { order.firstIndex(of: $0) }
+        let range = pages.range(containing: browsing ?? current ?? 0)
         VStack(alignment: .leading, spacing: 6) {
-            if range.count < titles.count {
+            if !groups.seasons.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach([nil as Int?] + groups.seasons.map(Optional.some), id: \.self) { number in
+                            Button(number.map { "第\($0)季" } ?? "全部") {
+                                season = number
+                                browsing = nil
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(season == number ? Color.accentColor : Color.secondary)
+                            .accessibilityAddTraits(season == number ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+            if range.count < order.count {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
@@ -40,7 +75,7 @@ struct EpisodeList: View {
                 }
             }
             EpisodeLayout {
-                ForEach(range, id: \.self) { index in
+                ForEach(Array(order[range]), id: \.self) { index in
                     let active = index == selected
                     Button {
                         choose(index)
@@ -69,8 +104,15 @@ struct EpisodeList: View {
                 }
             }
         }
-        .onChange(of: selected) { browsing = nil }
-        .onChange(of: titles) { browsing = nil }
+        .onChange(of: selected) {
+            browsing = nil
+            if current == nil { season = nil }
+        }
+        .onChange(of: reversed) { browsing = nil }
+        .onChange(of: titles) {
+            browsing = nil
+            season = nil
+        }
     }
 }
 

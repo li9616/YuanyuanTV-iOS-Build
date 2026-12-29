@@ -4,6 +4,28 @@ import XCTest
 @testable import YuanyuanTV
 
 final class SearchHealthTests: XCTestCase {
+    @MainActor
+    func testSearchStatusDistinguishesEmptyAnswersFromPluginIncompatibility() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let health = SearchHealth(defaults: defaults)
+        let station = source("one", revision: UUID(), jar: true)
+        XCTAssertNil(health.lastSearch(at: station))
+        health.record(station, count: 0, seconds: 1, failed: true, incompatible: true)
+        XCTAssertEqual(health.lastSearch(at: station), .incompatible)
+        health.record(station, count: 0, seconds: 1, failed: true)
+        XCTAssertEqual(health.lastSearch(at: station), .failed)
+        health.record(station, count: 0, seconds: 1, failed: false)
+        XCTAssertEqual(health.lastSearch(at: station), .empty)
+        health.record(station, count: 4, seconds: 1, failed: false)
+        health.record(station, count: 0, seconds: 2, failed: false, firstPage: false)
+        XCTAssertEqual(health.lastSearch(at: station), .results)
+        XCTAssertNil(health.lastSearch(at: source("one", revision: UUID(), jar: true)))
+        health.remove(revision: station.revision)
+        XCTAssertNil(health.lastSearch(at: station))
+    }
+
     private func source(_ key: String, revision: UUID, name: String = "private", jar: Bool = false) -> Station {
         let api = URL(string: "https://private.example/api?token=secret")!
         let site = Site(key: key, name: name, api: api, type: jar ? 3 : 1, plugin: jar ? .jar : nil)

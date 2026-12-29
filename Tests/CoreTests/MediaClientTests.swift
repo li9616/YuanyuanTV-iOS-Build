@@ -65,6 +65,9 @@ private final class Fixture: URLProtocol {
                 #"{"list":[{"vod_id":34,"vod_name":"潮汐","vod_play_from":"蓝光","vod_play_url":"正片$opaque#附录$two+two"}]}"#
         case "/api" where value("play") == "two+two" && value("flag") == "蓝光":
             payload = #"{"parse":0,"url":"https://cdn.example/2.mp4?sig=%2B%2F"}"#
+        case "/rotate" where value("play") != nil:
+            let host = value("flag") == "代理" ? "127.0.0.1" : "cdn.example"
+            payload = #"{"parse":0,"url":"https://\#(host)/\#(UUID()).mp4"}"#
         case "/categories" where value("t") == "movie" && value("pg") == "1":
             payload = #"{"pagecount":2,"list":[{"vod_id":"1","vod_name":"电影","vod_pic":"/cover.jpg"}]}"#
         case "/categories":
@@ -78,7 +81,7 @@ private final class Fixture: URLProtocol {
         case "/catalog" where value("ids") == "2,4" && value("ac") == "detail":
             payload = """
                 {"list":[{"vod_id":"4","vod_name":"日","vod_pic":"/sun.jpg"},
-                {"vod_id":"2","vod_name":"海","vod_pic":"/sea.jpg"}]}
+                {"vod_id":"2","vod_name":"海","vod_pic":"/sea.jpg","vod_play_from":"高清","vod_play_url":"正片$https://cdn.example/sea.mp4"}]}
                 """
         case "/repeat":
             let id = UUID().uuidString
@@ -160,6 +163,47 @@ final class MediaClientTests: XCTestCase {
         let line = try XCTUnwrap(listing.movie.lines.first)
         let video = try await client.playback(for: listing.origin, at: station, line: line, index: 1)
         XCTAssertEqual(video, .media(URL(string: "https://cdn.example/2.mp4?sig=%2B%2F")!))
+    }
+
+    func testPlayerReusesPreparedEpisodeButRefreshesExpiredLinksAndIsolatesRoutes() async throws {
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let client = MediaClient(session: session)
+        let site = Site(key: "a", name: "站点", api: URL(string: "https://media.example/rotate")!, type: 4)
+        let origin = Origin.site(UUID(), site.key)
+        let revision = UUID()
+        let episodes = [Episode(name: "一", value: "a"), Episode(name: "二", value: "b")]
+        let lines = ["电影", "高清", "代理", "夸克"].map { Line(name: $0, episodes: episodes) }
+        let movie = Movie(id: "1", name: "海", remark: "", summary: "", lines: lines)
+        let listing = Listing(origin: origin, movie: movie)
+        func route(_ line: Int, revision: UUID) -> PlaybackRoute {
+            let station = Station(id: origin, revision: revision, name: site.name, site: site, channels: [])
+            return PlaybackRoute(listing: listing, station: station, lineIndex: line, manual: true)
+        }
+        let current = route(0, revision: revision)
+        let first = try await client.playback(for: current, index: 0, intent: .prepare)
+        let other = try await client.playback(for: current, index: 1, intent: .play)
+        let switched = try await client.playback(for: route(1, revision: revision), index: 0, intent: .play)
+        let back = try await client.playback(for: current, index: 0, intent: .play)
+        XCTAssertNotEqual(first, other)
+        XCTAssertNotEqual(first, switched)
+        XCTAssertEqual(first, back)
+        let fresh = try await client.playback(for: current, index: 0, intent: .refresh)
+        let replay = try await client.playback(for: current, index: 0, intent: .play)
+        XCTAssertNotEqual(fresh, first)
+        XCTAssertEqual(fresh, replay)
+        let updated = try await client.playback(for: route(0, revision: UUID()), index: 0, intent: .play)
+        XCTAssertNotEqual(updated, fresh)
+        for index in [2, 3] {
+            let selected = route(index, revision: revision)
+            let a = try await client.playback(for: selected, index: 0, intent: .play)
+            let b = try await client.playback(for: selected, index: 0, intent: .play)
+            XCTAssertNotEqual(a, b, "Never reuse a loopback proxy or a drive operation")
+        }
+        do {
+            _ = try await client.playback(for: route(3, revision: revision), index: 0, intent: .prepare)
+            XCTFail("Drive operations require an explicit selection")
+        } catch is MediaError {}
     }
 
     @MainActor
@@ -348,8 +392,14 @@ final class MediaClientTests: XCTestCase {
             let page = try await client.page(at: station, for: action)
             print("first list \(action) \(start.duration(to: .now))")
             XCTAssertEqual(page.movies.map { $0.poster?.lastPathComponent }, [nil, "existing.jpg", nil])
-            let filled = try await client.fillingPosters(page, site: site)
+            let filled = try await client.fillingPosters(page, site: site, station: station)
             XCTAssertEqual(filled.movies.map { $0.poster?.lastPathComponent }, ["sea.jpg", "existing.jpg", "sun.jpg"])
+            let listing = Listing(origin: station.id, movie: filled.movies[0])
+            let details = try await client.details(for: listing, at: station)
+            XCTAssertEqual(details.movie.lines.first?.episodes.first?.value, "https://cdn.example/sea.mp4")
+            let updated = Station(id: station.id, revision: UUID(), name: site.name, site: site, channels: [])
+            let old = await client.detailCache.cached(.init(station: updated, movie: listing.movie.id))
+            XCTAssertNil(old)
         }
     }
 

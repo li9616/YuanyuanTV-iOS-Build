@@ -28,6 +28,26 @@ struct MediaClient: Sendable {
     static let limit = 8 * 1024 * 1024
 
     let recentSearch = RecentSearch()
+    let detailCache = RequestCache<DetailKey, Movie>(limit: 48, ttl: .seconds(300)) { movie in
+        guard movie.action == nil, movie.folder != true, movie.lines.contains(where: { !$0.episodes.isEmpty }),
+            let bytes = try? JSONEncoder().encode(movie)
+        else { return false }
+        return bytes.count <= 512 * 1024
+    }
+    let streamCache = RequestCache<StreamKey, PlaybackTarget>(limit: 16, ttl: .seconds(120)) { target in
+        // Local adapters and drive handles have a single owner. Never hand them to a later player.
+        guard case .media(let url, _) = target, Catalog.webURL(url.absoluteString) != nil,
+            let host = url.host?.lowercased(), !["127.0.0.1", "localhost", "::1", "[::1]"].contains(host)
+        else { return false }
+        return url.absoluteString.utf8.count <= 16_384
+    }
+
+    func clearMemory() async {
+        await recentSearch.clear()
+        await detailCache.clear()
+        await streamCache.clear()
+    }
+
     private let session: URLSession
     var recoverPlugin: (@Sendable (Station) async -> Station?)?
 
@@ -36,8 +56,35 @@ struct MediaClient: Sendable {
     }
 
     func subscription(at url: URL) async throws -> Subscription {
-        let (data, base) = try await load(url, headers: ["User-Agent": "okhttp/4.12.0"])
-        return try Catalog.subscription(data, base: base)
+        guard case .catalog(let result) = try await readSubscription(at: url) else {
+            throw MediaError("请在「设置 → 片源」中确认并启用脚本订阅。")
+        }
+        return result
+    }
+
+    enum SourceDocument: Sendable {
+        case catalog(Subscription)
+        case script(ScriptImport)
+    }
+
+    func readSubscription(at url: URL) async throws -> SourceDocument {
+        let headers = ["User-Agent": "okhttp/4.12.0"]
+        let data: Data
+        let base: URL
+        #if canImport(TVCore)
+            if ["js", "mjs", "py"].contains(url.pathExtension.lowercased()) {
+                guard Catalog.webURL(url.absoluteString) != nil else { throw PluginVersionError.invalid }
+                (data, base) = try await TVCore.HTTPClient(session: session).get(
+                    url, headers: headers, fresh: true, limit: PluginVersions.limit)
+                guard Catalog.webURL(base.absoluteString) != nil else { throw PluginVersionError.invalid }
+            } else {
+                (data, base) = try await load(url, headers: headers)
+            }
+        #else
+            (data, base) = try await load(url, headers: headers)
+        #endif
+        if let script = try ScriptImport(data, origin: base) { return .script(script) }
+        return .catalog(try Catalog.subscription(data, base: base))
     }
 
     func page(
@@ -48,6 +95,9 @@ struct MediaClient: Sendable {
             if site.plugin != nil {
                 guard station.plugins != nil else { throw MediaError("请先在「设置 → 片源」信任此订阅，才能运行插件。") }
                 #if canImport(TVCore)
+                    if station.usesSpiderGateway {
+                        return try await SpiderGateway.page(at: station, for: action, filters: filters)
+                    }
                     if site.publicCharts == true {
                         switch action {
                         case .home where station.prefersPublicCharts:
@@ -67,31 +117,7 @@ struct MediaClient: Sendable {
                         default: break
                         }
                     }
-                    let firstPage: Bool =
-                        switch action {
-                        case .search(_, 1), .category(_, 1): true
-                        default: false
-                        }
-                    if firstPage, station.supportsPanSearch, let client = try? station.pluginClient(),
-                        let address = client.site.raw["ext"]?.object?["siteUrl"]?.string,
-                        let base = Catalog.webURL(address)
-                    {
-                        switch action {
-                        case .search(let keyword, _):
-                            do {
-                                let term = NovelScript.simplified.convert(keyword)
-                                let url = try PanSearch.request(term, base: base)
-                                let (data, _) = try await load(url, headers: ["User-Agent": "okhttp/4.12.0"])
-                                return try PanSearch.page(data, keyword: keyword)
-                            } catch {
-                                try Task.checkCancellation()
-                                // Nonstandard servers keep the subscription's original spider.
-                            }
-                        case .category(let id, _):
-                            if let folder = try PanSearch.folder(id) { return folder }
-                        default: break
-                        }
-                    }
+                    if let page = try await adaptedPage(at: station, for: action, filters: filters) { return page }
                     do {
                         return try await pluginPage(at: station, action: action, filters: filters, preview: preview)
                     } catch {
@@ -211,14 +237,22 @@ struct MediaClient: Sendable {
     #endif
 
     // Some CMS list calls omit vod_pic. Ask for one batch, and keep the list even if details fail.
-    func fillingPosters(_ page: Page, site: Site) async throws -> Page {
+    func fillingPosters(_ page: Page, site: Site, station: Station? = nil) async throws -> Page {
         guard site.type == 0 || site.type == 1 else { return page }
         let ids = page.movies.lazy.filter { $0.poster == nil && !$0.id.contains(",") }.prefix(50).map(\.id)
         guard !ids.isEmpty else { return page }
         do {
+            let started = ContinuousClock.now
             let (data, _) = try await load(Catalog.request(site, .detail(ids.joined(separator: ","))))
             let details = try Catalog.page(data, site: site)
-            let byID = Dictionary(uniqueKeysWithValues: details.movies.map { ($0.id, $0) })
+            let byID = Dictionary(details.movies.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            if let station, station.site == site, site.plugin == nil {
+                for id in ids {
+                    if let movie = byID[id] {
+                        await detailCache.store(movie, for: DetailKey(station: station, movie: id), started: started)
+                    }
+                }
+            }
             var result = page
             for index in result.movies.indices where result.movies[index].poster == nil {
                 guard let detail = byID[result.movies[index].id] else { continue }
@@ -238,11 +272,22 @@ struct MediaClient: Sendable {
             guard let station, station.id == listing.origin else {
                 throw MediaError("订阅中已找不到原站点，请更换片源。")
             }
-            let page = try await page(at: station, for: .detail(listing.movie.id))
-            guard let found = page.movies.first(where: { $0.id == listing.movie.id }) else {
-                throw MediaError("未找到该影片或频道，请更新订阅或更换片源。")
+            let id = listing.movie.id
+            let fetch: @Sendable () async throws -> Movie = {
+                let page = try await self.page(at: station, for: .detail(id))
+                guard let found = page.movies.first(where: { $0.id == id }) else {
+                    throw MediaError("未找到该影片或频道，请更新订阅或更换片源。")
+                }
+                return found
             }
-            var details = found
+            var details: Movie
+            // JAR episodes include the detail ID. PluginSession restores that Spider state on demand.
+            if let site = station.site, site.plugin == nil || (site.plugin == .jar && station.plugins != nil) {
+                details = try await detailCache.value(DetailKey(station: station, movie: id), load: fetch)
+            } else {
+                details = try await fetch()
+            }
+            try Task.checkCancellation()
             if details.poster == nil {
                 details.poster = listing.movie.poster
                 details.posterHeaders = listing.movie.posterHeaders
@@ -260,6 +305,35 @@ struct MediaClient: Sendable {
         return Listing(origin: listing.origin, movie: movie)
     }
 
+    enum PlaybackIntent { case prepare, play, refresh }
+
+    func playback(for route: PlaybackRoute, index: Int, intent: PlaybackIntent) async throws -> PlaybackTarget {
+        let listing = route.listing
+        let line = route.line
+        guard let station = route.station, station.id == listing.origin else {
+            throw MediaError("原站点已失效，请更换片源。")
+        }
+        guard station.canPrepare(line, index: index) else {
+            guard intent != .prepare else { throw MediaError("请在选择剧集后获取此线路。") }
+            return try await playback(for: listing.origin, at: station, line: line, index: index)
+        }
+        let key = StreamKey(
+            detail: DetailKey(station: station, movie: listing.movie.id), line: line.name, episode: line.episodes[index]
+        )
+        if intent == .refresh { await streamCache.remove { $0 == key } }
+        return try await streamCache.value(key) {
+            #if canImport(TVCore)
+                if intent == .prepare, station.site?.plugin != nil {
+                    guard let target = try await self.adaptedPlayback(at: station, episode: key.episode) else {
+                        throw MediaError("请重新打开影片，刷新播放线路。")
+                    }
+                    return target
+                }
+            #endif
+            return try await self.playback(for: listing.origin, at: station, line: line, index: index)
+        }
+    }
+
     func playback(for origin: Origin, at station: Station?, line: Line, index: Int) async throws -> PlaybackTarget {
         guard origin.feedID == nil ? station == nil : station?.id == origin else {
             throw MediaError("原站点已失效，请更换片源。")
@@ -269,6 +343,10 @@ struct MediaClient: Sendable {
         let value = episode.value
         if let station, station.site?.plugin != nil {
             #if canImport(TVCore)
+                if station.usesSpiderGateway { return try await SpiderGateway.playback(at: station, episode: episode) }
+                guard episode.pluginID != "gateway" else { throw MediaError("网关已更改，请重新打开影片。") }
+                let episode = try await originalDriveEpisode(episode, at: station)
+                if let target = try await adaptedPlayback(at: station, episode: episode) { return target }
                 do {
                     return .plugin(try await station.pluginPlayback(episode))
                 } catch {

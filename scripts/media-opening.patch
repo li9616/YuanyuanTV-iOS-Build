@@ -1,0 +1,559 @@
+--- a/HLSProxy.swift
++++ b/HLSProxy.swift
+@@ -16,7 +16,7 @@
+ /// - keeps a loopback live relay's segment names stable when it regenerates its paths on every playlist reload.
+ ///
+ /// Memory stays bounded: a playlist is read to at most 16 MB and given up on as soon as its first bytes are a stream
+-/// (an `.m3u8` address that sends endless MPEG-TS), and segments are passed through as they come, not held whole.
++/// (an `.m3u8` address that sends endless MPEG-TS). VOD read-ahead uses the relay's bounded streaming buffers.
+ public actor HLSProxy {
+     /// Upstream transfer counters for the player's loading card, and the last upstream failure: AVPlayer only hears
+     /// the status the proxy answers, so speed and the real reason must come from here.
+@@ -113,6 +113,14 @@
+     private var opening: (deadline: ContinuousClock.Instant, patience: Patience)?
+     private var requestedPlaylists: Set<String> = []
+     private var openingRequests: [String: Task<Upstream, Error>] = [:]
++    private let prefetchVOD: Bool
++    private var warmingVariant: Task<Void, Never>?
++    private var variants = Set<URL>()
++    private var readAhead: HLSReadAhead?
++    private var segmentPool: SegmentPool?
++    private var warming: [URL: Task<WarmSegment?, Never>] = [:]
++    private var serving = Set<URL>()
++    private var expiry: Task<Void, Never>?
+     /// A fresh address of the stream, and the headers it is asked with, for a live playlist whose reload was refused.
+     public typealias Renew = @Sendable () async -> (url: URL, headers: [String: String])?
+     private var renew: Renew?
+@@ -141,7 +149,11 @@
+     #if DEBUG
+     private var qaDropped = false
+     #endif
+-    public init(headers: [String: String]) { self.headers = headers }
++    public init(headers: [String: String], prefetchVOD: Bool = false) {
++        self.headers = headers
++        let safeHeaders: Set<String> = ["user-agent", "origin", "referer", "accept", "accept-language"]
++        self.prefetchVOD = prefetchVOD && headers.keys.allSatisfy { safeHeaders.contains($0.lowercased()) }
++    }
+ 
+     /// Where a fresh address of the stream comes from when the server refuses a reload of a live playlist AVPlayer is
+     /// reading (401, 403, 404, 410, or a short answer that isn't a playlist): the room's platform or the episode's
+@@ -163,13 +175,14 @@
+         opening = (deadline, patience)
+         let started = clock.now
+         do {
+-            let first = try await firstPlaylist(url, until: deadline, hedge: patience.hedge)
++            var first = try await firstPlaylist(url, until: deadline, hedge: patience.hedge)
+             guard (200..<300).contains(first.status) || patience == .opening else { throw Failure.status(first.status) }
+             if patience == .adFiltering, !Self.startsPlaylist(first.data), HLSSanitizer.text(first.data) == nil {
+                 throw Failure.notPlaylist("non-HLS response")
+             }
+             if patience.prefetchesRenditions { await prefetchVariants(of: first, until: deadline) }
+             try Task.checkCancellation()
++            if prefetchVOD, patience == .adFiltering { prime(&first, master: true) }
+             prefetched[address.lastPathComponent] = (first, .now)
+             let seconds = (clock.now - started).components.seconds
+             if seconds > 15 { repaired("slow-playlist", host: url.host(), detail: "seconds=\(seconds)") }
+@@ -243,6 +256,11 @@
+         }
+     }
+     public func stop() {
++        warmingVariant?.cancel(); warmingVariant = nil
++        expiry?.cancel(); expiry = nil
++        variants.removeAll(); readAhead = nil; serving.removeAll()
++        discard(except: [])
++        segmentPool = nil
+         listener?.cancel(); listener = nil; routes.removeAll(); keys.removeAll(); prefetched.removeAll()
+         opening = nil; requestedPlaylists.removeAll()
+         openingRequests.values.forEach { $0.cancel() }; openingRequests.removeAll()
+@@ -292,6 +310,8 @@
+         var mime: String?
+         var url: URL
+         var contentRange: String?
++        /// Keep the exact sanitized and ad-filtered text used to choose the opening segments.
++        var preparedText: String?
+         /// For an answer the proxy made up because the server couldn't be reached: why, and the `URLError` code.
+         var failure: String?
+         var code: Int?
+@@ -488,7 +508,7 @@
+ 
+     /// A selected rendition's first HEAD and GET share the startup download. A HEAD alone leaves the reply
+     /// available for the first GET, while a live playlist's later reloads use the ordinary request policy.
+-    private func requestedPlaylist(_ url: URL, key: String, head: Bool) async throws -> Upstream {
++    private func requestedPlaylist(_ url: URL, key: String, head: Bool, speculative: Bool = false) async throws -> Upstream {
+         if let pending = openingRequests[key] {
+             let reply = try await pending.value
+             if !head { prefetched[key] = nil }
+@@ -498,8 +518,12 @@
+             return try await fetchPlaylist(url)
+         }
+         let task = Task {
+-            defer { openingRequests[key] = nil }
+-            let reply: Upstream
++            var accepted = false
++            defer {
++                openingRequests[key] = nil
++                if speculative && !accepted { requestedPlaylists.remove(key) }
++            }
++            var reply: Upstream
+             if let opening {
+                 // On mobile AVPlayer's own wait starts after the root was fetched. A slow root must not take
+                 // time away from the rendition AVPlayer chooses next.
+@@ -513,7 +537,9 @@
+                 reply = try await fetchPlaylist(url)
+             }
+             try Task.checkCancellation()
+-            if head { prefetched[key] = (reply, .now) }
++            accepted = !speculative || (reply.status == 200 && HLSSanitizer.text(reply.data) != nil)
++            if accepted, variants.contains(url) { prime(&reply, master: false) }
++            if head, accepted { prefetched[key] = (reply, .now) }
+             return reply
+         }
+         openingRequests[key] = task
+@@ -638,7 +664,7 @@
+         }
+         var data = reply.data
+         var mime = reply.mime ?? "application/octet-stream"
+-        if let playlistText = servedText(reply, quiet: false) {
++        if let playlistText = reply.preparedText ?? servedText(reply, quiet: false) {
+             mime = "application/vnd.apple.mpegurl"
+             if let key, renew != nil { noteWindow(key, playlistText, origin: reply.url) }
+             let rewritten = rewrite(playlistText, origin: reply.url, playlist: key)
+@@ -672,10 +698,179 @@
+         return text
+     }
+ 
++    // MARK: Selected episode
++
++    private var canWarm: Bool {
++        let device = ProcessInfo.processInfo
++        return !device.isLowPowerModeEnabled && device.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
++    }
++
++    private func prime(_ reply: inout Upstream, master: Bool) {
++        guard listener != nil, canWarm, reply.status == 200, reply.data.count <= 1 << 20,
++              let text = servedText(reply, quiet: false) else { return }
++        reply.preparedText = text
++        if master, text.contains("#EXT-X-STREAM-INF:") {
++            let origin = reply.url
++            let choices = HLS.variants(text, base: origin).map(\.url)
++            variants = Set(choices.filter { HLSReadAhead.sameOrigin($0, origin) })
++            // Let the player choose between bitrates. A sole rendition can use the same HEAD/GET task now.
++            guard choices.count == 1, let url = variants.first else { return }
++            let key = register(url, kind: .playlist).lastPathComponent
++            warmingVariant = Task {
++                guard (await PluginWarmUp.current()).allowsWarmUp, !Task.isCancelled, listener != nil,
++                      !requestedPlaylists.contains(key) else { return }
++                _ = try? await requestedPlaylist(url, key: key, head: true, speculative: true)
++            }
++            return
++        }
++        let urls = Self.addresses(in: text, origin: reply.url).map(\.url)
++        readAhead = HLSReadAhead(text, origin: reply.url, urls: urls)
++        warm(readAhead?.first ?? [])
++    }
++
++    /// One connection pool for this playback only. A task still starting keeps it alive through open().
++    private final class SegmentPool: Sendable {
++        let session: URLSession
++        init() {
++            let configuration = URLSessionConfiguration.ephemeral
++            configuration.urlCache = nil
++            configuration.httpCookieStorage = nil
++            configuration.httpShouldSetCookies = false
++            configuration.urlCredentialStorage = nil
++            configuration.httpMaximumConnectionsPerHost = 3
++            configuration.allowsConstrainedNetworkAccess = false
++            configuration.allowsExpensiveNetworkAccess = false
++            session = URLSession(configuration: configuration, delegate: SegmentDelegate(), delegateQueue: nil)
++        }
++        deinit { session.invalidateAndCancel() }
++    }
++
++    private struct WarmSegment: Sendable {
++        let stream: RelayUpstream
++        let prefix: Data
++        let response: HTTPURLResponse
++
++        static func start(_ request: URLRequest, pool: SegmentPool) async -> Self? {
++            defer { withExtendedLifetime(pool) {} }
++            guard !Task.isCancelled, let stream = try? await RelayUpstream.open(request, in: pool.session) else { return nil }
++            do {
++                guard let response = stream.response, response.statusCode == 200,
++                      response.value(forHTTPHeaderField: "Content-Range") == nil,
++                      response.mimeType?.lowercased().contains("mpegurl") != true else {
++                    stream.close()
++                    return nil
++                }
++                var prefix = Data()
++                while prefix.count < 1024 || (prefix.count < HLSProxy.headLimit && MediaPayload.imagePrefixLimit(prefix) != nil) {
++                    guard let bytes = try await stream.next() else { break }
++                    prefix.append(bytes)
++                }
++                guard !prefix.isEmpty, !HLSProxy.startsPlaylist(prefix), !Task.isCancelled else {
++                    stream.close()
++                    return nil
++                }
++                return Self(stream: stream, prefix: prefix, response: response)
++            } catch {
++                stream.close()
++                return nil
++            }
++        }
++    }
++
++    private func discard(except kept: Set<URL>) {
++        for (url, task) in warming where !kept.contains(url) {
++            warming[url] = nil
++            task.cancel()
++            Task { if let part = await task.value { part.stream.close() } }
++        }
++    }
++
++    private func warm(_ urls: [URL]) {
++        expiry?.cancel()
++        let targets = canWarm ? HLSReadAhead.targets(urls, serving: serving) : []
++        discard(except: serving.union(targets))
++        guard !targets.isEmpty else {
++            if serving.isEmpty { segmentPool = nil }
++            return
++        }
++        let pool = segmentPool ?? SegmentPool()
++        segmentPool = pool
++        for url in targets where warming[url] == nil {
++            var request = URLRequest(url: HostRedirects.shared.rewrite(url), timeoutInterval: 4)
++            headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
++            warming[url] = Task(priority: serving.isEmpty ? .userInitiated : .utility) { [request] in
++                await WarmSegment.start(request, pool: pool)
++            }
++        }
++        expiry = Task { [weak self] in
++            do { try await Task.sleep(for: .seconds(20)) } catch { return }
++            await self?.expireSegments()
++        }
++    }
++
++    private func expireSegments() {
++        guard !Task.isCancelled else { return }
++        discard(except: serving)
++        if serving.isEmpty { segmentPool = nil }
++    }
++
++    private func warmSuccessors(of url: URL) {
++        if let next = readAhead?.successors(of: url) { warm(next) }
++    }
++
++    private func relayWarm(_ connection: NWConnection, url: URL, head: Bool, range: String?) async -> Bool {
++        guard let job = warming[url], head || !serving.contains(url) else { return false }
++        if !head { serving.insert(url) }
++        defer {
++            if !head, warming[url] == job {
++                serving.remove(url)
++                warming[url] = nil
++                if warming.isEmpty { segmentPool = nil }
++            }
++        }
++        let part = await job.value
++        guard listener != nil else { connection.cancel(); return true }
++        guard let part else {
++            // A slow, metered or incompatible origin gets the ordinary relay for this rendition.
++            if warming[url] == job { readAhead = nil; discard(except: serving) }
++            return false
++        }
++        defer { if !head { part.stream.close() } }
++        let body = MediaPayload.transportStream(part.prefix)
++        let dropped = part.prefix.count - body.count
++        if dropped > 0 { repaired("image-header", host: url.host(), detail: "bytes=\(dropped)") }
++        let mime = dropped > 0 ? "video/mp2t" : part.response.mimeType ?? "application/octet-stream"
++        let length = Int(part.stream.length) - dropped
++        let partial = range == "0-" && length > 0
++        let header = Self.header(code: partial ? 206 : 200, length: length > 0 ? length : nil, mime: mime,
++                                 extra: partial ? "Content-Range: bytes 0-\(length - 1)/\(length)\r\n" : "")
++        guard await write(connection, header) else { connection.cancel(); return true }
++        if head { finish(connection); return true }
++        stats.received(part.prefix.count, from: url.host())
++        guard await write(connection, body) else { connection.cancel(); return true }
++        // Give the current segment its first write before opening two successors.
++        warmSuccessors(of: url)
++        do {
++            while let chunk = try await part.stream.next() {
++                stats.received(chunk.count, from: url.host())
++                guard await write(connection, chunk) else { connection.cancel(); return true }
++            }
++            finish(connection)
++        } catch {
++            stats.failed(url.host(), status: nil, message: error.localizedDescription, code: (error as? URLError)?.code.rawValue)
++            connection.cancel()
++        }
++        return true
++    }
++
+     /// A segment, passed on as it comes. Only an image prefix needs the full inspection window.
+     private func relay(_ connection: NWConnection, url: URL, range: String?, head: Bool) async {
+         // A segment's byte range (`#EXT-X-BYTERANGE`) is asked of the server: not the whole file each time.
+         let forwarded = range == nil || range == "0-" ? nil : range.map { "bytes=" + $0 }
++        if !head, let window = readAhead?.requested(url) {
++            discard(except: serving.union(forwarded == nil ? window : []))
++        }
++        if forwarded == nil, await relayWarm(connection, url: url, head: head, range: range) { return }
+         let stream: URLSession.AsyncBytes, response: HTTPURLResponse
+         do { (stream, response) = try await open(url, range: forwarded) }
+         catch { fail(connection, url: url, error); return }
+@@ -685,6 +880,7 @@
+             stats.failed(host, status: response.statusCode, message: nil)
+             send(connection, code: (400..<600).contains(response.statusCode) ? response.statusCode : 502, data: Data()); return
+         }
++        if !head, forwarded == nil { warmSuccessors(of: url) }
+         var iterator = stream.makeAsyncIterator()
+         var first = Data()
+         var ended = false
+@@ -964,3 +1160,49 @@
+         max(1, Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18)
+     }
+ }
++
++/// Only an actual player GET moves the window. A speculative download never schedules another.
++struct HLSReadAhead {
++    private let segments: [URL]
++    private let positions: [URL: Int]
++    private var cursor: Int?
++
++    static func sameOrigin(_ url: URL, _ base: URL) -> Bool {
++        ["http", "https"].contains(url.scheme?.lowercased()) && url.scheme == base.scheme
++            && url.host != nil && url.host == base.host && url.port == base.port
++            && url.user == nil && url.password == nil && url.fragment == nil
++    }
++
++    init?(_ text: String, origin: URL, urls: [URL]) {
++        guard !urls.isEmpty, urls.count <= 4096,
++              !["#EXT-X-STREAM-INF:", "#EXT-X-BYTERANGE:", "#EXT-X-START:", "#EXT-X-GAP", "#EXT-X-PART:",
++                "#EXT-X-PLAYLIST-TYPE:EVENT", "#EXT-X-KEY:", "#EXT-X-MAP:", "URI="].contains(where: { text.contains($0) }),
++              urls.allSatisfy({ Self.sameOrigin($0, origin) }) else { return nil }
++        let positions = Dictionary(zip(urls, urls.indices), uniquingKeysWith: { first, _ in first })
++        guard positions.count == urls.count else { return nil }
++        let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
++        guard lines.contains("#EXT-X-ENDLIST"), lines.filter({ $0.hasPrefix("#EXTINF:") }).count == urls.count,
++              lines.filter({ !$0.isEmpty && !$0.hasPrefix("#") }).count == urls.count else { return nil }
++        segments = urls
++        self.positions = positions
++    }
++
++    var first: [URL] { Array(segments.prefix(1)) }
++
++    /// Adjacent requests can reach the proxy out of order. A larger backwards step is a seek.
++    mutating func requested(_ url: URL) -> [URL]? {
++        guard let index = positions[url] else { return nil }
++        if let cursor, (cursor - 2 ... cursor).contains(index) { return nil }
++        cursor = index
++        return Array(segments[index...].prefix(3))
++    }
++
++    func successors(of url: URL) -> [URL]? {
++        guard let cursor, segments[cursor] == url else { return nil }
++        return Array(segments.dropFirst(cursor + 1).prefix(2))
++    }
++
++    static func targets(_ urls: [URL], serving: Set<URL>) -> [URL] {
++        Array(urls.filter { !serving.contains($0) }.prefix(max(0, 3 - serving.count)))
++    }
++}
+--- a/CloudStreams.swift
++++ b/CloudStreams.swift
+@@ -373,7 +373,11 @@
+ }
+ 
+ actor CloudByteStream {
++    #if DEBUG
++    static let chunkSize = ProcessInfo.processInfo.arguments.contains("-cloudChunk1MiB") ? 1 << 20 : 2 << 20
++    #else
+     static let chunkSize = 2 << 20
++    #endif
+     /// Connections at once. Drives cap each connection, so a 4K bitrate needs several.
+     static let parallel = 6
+     /// How far ahead of the bytes AVPlayer is reading the stream fetches on its own.
+@@ -422,6 +426,7 @@
+     /// before it has read the index: nothing in them is retagged (`playableSampleEntries`).
+     private var indexBytes: Range<Int>?
+     private var frontIndex: Bool?
++    private var waitingForFrontIndex: Int?
+     /// The bytes of chunks still arriving, by the download that is filling them.
+     private var partial: [Int: (download: UUID, bytes: Data)] = [:]
+     /// Reads waiting for more of a chunk that is arriving.
+@@ -526,7 +531,14 @@
+     /// refuses one past its limit, and before it served any bytes that reads as a refused link.
+     private func fetchIndexEarly(_ head: Data) {
+         if indexBytes == nil { indexBytes = CloudStreams.indexRange(head, length: source.length) }
+-        guard chunks > 3, !hasFrontIndex(head),
++        let available = cache[0] ?? partial[0]?.bytes ?? head
++        // A front moov can exceed the sniffed prefix. Check it on arrival before spending a connection on the tail.
++        if let end = indexBytes?.upperBound, end < min(Self.chunkSize, sourceLength), end > available.count {
++            waitingForFrontIndex = end
++            return
++        }
++        waitingForFrontIndex = nil
++        guard chunks > 3, !hasFrontIndex(available),
+               ["mp4", "m4v", "mov"].contains((source.name as NSString).pathExtension.lowercased()),
+               cache[chunks - 1] == nil, inflight[chunks - 1] == nil else { return }
+         _ = start(chunks - 1)
+@@ -641,6 +653,9 @@
+     }
+ 
+     private func wake(_ index: Int) {
++        if index == 0, let end = waitingForFrontIndex, let bytes = partial[0]?.bytes, bytes.count >= end {
++            fetchIndexEarly(bytes)
++        }
+         for waiter in arrivals.removeValue(forKey: index) ?? [] { waiter.resume() }
+     }
+ 
+--- a/MediaRelay.swift
++++ b/MediaRelay.swift
+@@ -478,6 +478,38 @@
+     }
+ }
+ 
++/// URLSession does not deliver data callbacks to a task-specific delegate on every system.
++final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
++    private let lock = NSLock()
++    private var streams = [Int: RelayUpstream]()
++
++    func register(_ task: URLSessionDataTask, _ stream: RelayUpstream) {
++        lock.withLock { streams[task.taskIdentifier] = stream }
++    }
++
++    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
++                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
++        guard let stream = lock.withLock({ streams[dataTask.taskIdentifier] }) else { completionHandler(.cancel); return }
++        stream.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
++    }
++
++    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
++        let stream = lock.withLock { streams[dataTask.taskIdentifier] }
++        stream?.urlSession(session, dataTask: dataTask, didReceive: data)
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
++        let stream = lock.withLock { streams.removeValue(forKey: task.taskIdentifier) }
++        stream?.urlSession(session, task: task, didCompleteWithError: error)
++    }
++
++    // Let the ordinary player request handle redirects, without forwarding speculative headers.
++    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
++                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
++        completionHandler(nil)
++    }
++}
++
+ /// One upstream response read as it arrives. It pauses while far ahead of its reader, so a player that stops
+ /// reading doesn't pull a whole file into memory.
+ final class RelayUpstream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+@@ -487,6 +519,8 @@
+     private var task: URLSessionDataTask?
+     private var opening: CheckedContinuation<Void, Error>?
+     private var chunks: [Data] = []
++    private var acceptedBytes = 0
++    private var replayBytes = 0
+     private var buffered = 0
+     private var paused = false
+     private var finished = false
+@@ -500,17 +534,30 @@
+     /// The response to `request`, once its headers arrived.
+     static func open(_ request: URLRequest, configuration: URLSessionConfiguration, trusts: @escaping @Sendable (String) -> Bool) async throws -> RelayUpstream {
+         let upstream = RelayUpstream(trusts: trusts)
++        let session = URLSession(configuration: configuration, delegate: upstream, delegateQueue: nil)
++        return try await start(request, upstream: upstream, session: session, pool: nil)
++    }
++
++    /// Each HLS segment has its own delegate and backpressure. Closing it leaves the other transfers alone.
++    static func open(_ request: URLRequest, in session: URLSession) async throws -> RelayUpstream {
++        guard let pool = session.delegate as? SegmentDelegate else { throw URLError(.badURL) }
++        return try await start(request, upstream: RelayUpstream(trusts: { _ in false }), session: session, pool: pool)
++    }
++
++    private static func start(_ request: URLRequest, upstream: RelayUpstream, session: URLSession, pool: SegmentDelegate?) async throws -> RelayUpstream {
+         try await withTaskCancellationHandler {
+             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+-                let session = URLSession(configuration: configuration, delegate: upstream, delegateQueue: nil)
+                 let task = session.dataTask(with: request)
+                 let cancelled = upstream.lock.withLock {
+                     if upstream.finished { return true }
+-                    upstream.opening = continuation; upstream.session = session; upstream.task = task
++                    upstream.opening = continuation; upstream.task = task
++                    if let pool { pool.register(task, upstream) } else { upstream.session = session }
+                     return false
+                 }
+-                if cancelled { session.invalidateAndCancel(); continuation.resume(throwing: CancellationError()) }
+-                else { task.resume() }
++                if cancelled {
++                    if pool == nil { session.invalidateAndCancel() } else { task.cancel() }
++                    continuation.resume(throwing: CancellationError())
++                } else { task.resume() }
+             }
+         } onCancel: { upstream.close() }
+         return upstream
+@@ -561,13 +608,13 @@
+     }
+ 
+     func close() {
+-        let session = lock.withLock { () -> URLSession? in
++        let (session, task) = lock.withLock { () -> (URLSession?, URLSessionDataTask?) in
+             if !finished { failure = CancellationError() }
+             finished = true
+             chunks = []; buffered = 0
+-            return self.session
+-        }
+-        session?.invalidateAndCancel()
++            return (self.session, self.task)
++        }
++        if let session { session.invalidateAndCancel() } else { task?.cancel() }
+         end(CancellationError())
+     }
+ 
+@@ -575,7 +622,7 @@
+         let (opening, waiter) = lock.withLock { () -> (CheckedContinuation<Void, Error>?, CheckedContinuation<Void, Never>?) in
+             if !finished, let error { failure = error }
+             finished = true
+-            defer { self.opening = nil; self.waiter = nil }
++            defer { self.opening = nil; self.waiter = nil; self.task = nil }
+             return (self.opening, self.waiter)
+         }
+         opening?.resume(throwing: error ?? TVError.unsupported("no response"))
+@@ -584,6 +631,17 @@
+ 
+     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
++        // Some transports restart a suspended segment at byte zero. Do not append its prefix twice.
++        if let previous = self.response, self.session == nil {
++            guard let repeated = response as? HTTPURLResponse, previous.statusCode == 200,
++                  repeated.statusCode == 200, repeated.url == previous.url, previous.expectedContentLength > 0,
++                  repeated.expectedContentLength == previous.expectedContentLength,
++                  ["ETag", "Last-Modified"].allSatisfy({ previous.value(forHTTPHeaderField: $0) == repeated.value(forHTTPHeaderField: $0) })
++            else { completionHandler(.cancel); return }
++            lock.withLock { replayBytes = acceptedBytes }
++            completionHandler(.allow)
++            return
++        }
+         let opening = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+             self.response = response as? HTTPURLResponse
+             defer { self.opening = nil }
+@@ -596,7 +654,12 @@
+     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+         let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+             guard !finished else { return nil }
+-            chunks.append(data); buffered += data.count
++            let skip = min(data.count, replayBytes)
++            replayBytes -= skip
++            guard skip < data.count else { return nil }
++            let bytes = skip == 0 ? data : Data(data.dropFirst(skip))
++            acceptedBytes += bytes.count
++            chunks.append(bytes); buffered += bytes.count
+             if !paused, buffered > Self.high { paused = true; dataTask.suspend() }
+             defer { self.waiter = nil }
+             return self.waiter
+@@ -606,7 +669,7 @@
+ 
+     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+         end(error)
+-        session.finishTasksAndInvalidate()
++        self.session?.finishTasksAndInvalidate()
+     }
+ 
+     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,

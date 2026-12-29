@@ -5,11 +5,15 @@ import UIKit
 /// One episode owns its local adapters. Nothing here belongs in the saved library.
 @MainActor
 final class PluginPlayback {
+    private static var probes: [PlaybackQuality.Key: Opening.DirectProbe] = [:]
+    private let probeKey: PlaybackQuality.Key?
+    private let prefetchVOD: Bool
     private let channel: TVCore.Channel
     private let resolve: LinkRenewal.Resolve
     private let renewal: LinkRenewal
     private var source: URL
     private var resolved = false
+    private(set) var hasNativeItem = false
     private var output: URL
     private var proxy: HLSProxy?
     let isPlaylist: Bool
@@ -17,19 +21,32 @@ final class PluginPlayback {
     private var retried = false
     private var stopped = false
 
-    init(_ channel: TVCore.Channel, resolve: @escaping LinkRenewal.Resolve) {
+    init(
+        _ channel: TVCore.Channel, probeKey: PlaybackQuality.Key? = nil, prefetchVOD: Bool = false,
+        prepared: (proxy: HLSProxy, url: URL)? = nil, resolve: @escaping LinkRenewal.Resolve
+    ) {
+        self.probeKey = probeKey
+        self.prefetchVOD = prefetchVOD
         self.channel = channel
         self.resolve = resolve
         renewal = LinkRenewal(resolve: resolve)
         source = channel.url
-        output = channel.url
+        output = prepared?.url ?? channel.url
+        proxy = prepared?.proxy
         isPlaylist = Opening.isPlaylistProxy(channel.url)
         playlist = Opening.upstreamPlaylist(channel.url, headers: channel.headers)
         PluginConversionAhead.playbackChanged(true)
     }
 
-    var canSwitchPlaylist: Bool { playlist != nil && proxy != nil && !retried }
+    var canSwitchPlaylist: Bool { proxy != nil && !retried && (playlist != nil || prefetchVOD) }
     var usingBackup: Bool { playlist != nil && retried }
+    var complexTracks: Bool { !channel.subtitles.isEmpty }
+    var quality: String? { channel.quality }
+    var mediaName: String {
+        if isHLS { return "video.m3u8" }
+        if Opening.format(source.lastPathComponent) != "other" { return source.lastPathComponent }
+        return channel.name
+    }
 
     var isDrive: Bool {
         source.scheme == CloudStreams.scheme || CloudStreams.isDriveCopy(source)
@@ -115,11 +132,21 @@ final class PluginPlayback {
         source = try await host.recoverProxy(source)
         if CloudFiles.isFile(source) { source = try await CloudFiles.prepare(source) }
         try checkActive()
-        if let media = await host.directMedia(source, opening: true) {
+        if EmbeddedJarHost.isPluginProxy(source),
+            probeKey.flatMap({ Self.probes[$0] })?.allowed() != false
+        {
+            let media = await host.directMedia(source, opening: true)
             try checkActive()
-            let address = source
-            source = CloudStreams.register(media, renewal: renewal.renewal(length: media.length, name: media.name)) {
-                await host.directMedia(address)
+            if let probeKey {
+                if Self.probes.count >= 128, Self.probes[probeKey] == nil { Self.probes.removeAll() }
+                Self.probes[probeKey, default: .init()].record(success: media != nil)
+            }
+            if let media {
+                let address = source
+                source = CloudStreams.register(media, renewal: renewal.renewal(length: media.length, name: media.name))
+                {
+                    await host.directMedia(address)
+                }
             }
         }
         try checkActive()
@@ -127,16 +154,18 @@ final class PluginPlayback {
     }
 
     func prepareCompatibility(reusing: Bool) async throws -> CompatibilityPlayer.Input {
+        hasNativeItem = false
         defer { if stopped || Task.isCancelled { stop() } }
         try checkActive()
+        if let proxy, proxy.serves(output) { return .playlist(output) }
         if reusing {
             // Stopping the remuxer normally clears the very same drive cache mpv is about to read.
             if let bytes = Remux.handOff(output) {
                 output = source
                 let name = await CloudStreams.source(for: source)?.name ?? source.lastPathComponent
+                if source.scheme == CloudStreams.scheme { return .bytes(SharedRemuxSource(bytes), name) }
                 return .bytes(bytes, name)
             }
-            if let proxy, proxy.serves(output) { return .playlist(output) }
             if let proxy {
                 self.proxy = nil
                 await proxy.stop()
@@ -188,7 +217,7 @@ final class PluginPlayback {
     }
 
     private func startPlaylist(_ url: URL, headers: [String: String]) async throws -> URL? {
-        let adapter = HLSProxy(headers: headers)
+        let adapter = HLSProxy(headers: headers, prefetchVOD: prefetchVOD && !isDrive)
         proxy = adapter
         do {
             let local = try await adapter.start(url: url, patience: .adFiltering)
@@ -235,7 +264,7 @@ final class PluginPlayback {
             return master
         }
         if HLSProxy.isLoopbackPlaylist(source)
-            || ext == "m3u8" && !headers.isEmpty && CloudStreams.playlistHeaders(for: source) == nil
+            || ext == "m3u8" && (prefetchVOD || !headers.isEmpty) && CloudStreams.playlistHeaders(for: source) == nil
         {
             if let local = try await startPlaylist(source, headers: headers) {
                 await proxy?.renewsLive(with: resolve)
@@ -289,6 +318,7 @@ final class PluginPlayback {
             asset = AVURLAsset(url: url, options: options)
         }
         let item = AVPlayerItem(asset: asset)
+        hasNativeItem = true
         if output.scheme == CENCStreams.scheme {
             item.preferredForwardBufferDuration = CENCStreams.forwardBufferDuration
         }

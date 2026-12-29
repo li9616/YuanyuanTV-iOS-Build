@@ -14,6 +14,13 @@ struct PlaybackTimeline {
         min(1, max(0, fraction)) * duration
     }
 
+    func countdown(at position: Double, rate: Float) -> Int? {
+        guard position.isFinite, rate.isFinite, rate > 0 else { return nil }
+        let left = (duration - position) / Double(rate)
+        guard left > 0, left <= 5 else { return nil }
+        return Int(left.rounded(.up))
+    }
+
     func swipe(from position: Double, fraction: Double) -> Double {
         min(duration, max(0, position + fraction * min(120, duration)))
     }

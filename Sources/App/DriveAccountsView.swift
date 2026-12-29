@@ -75,6 +75,7 @@ enum DriveProvider: String, Identifiable, CaseIterable {
 }
 
 struct DriveAccountsView: View {
+    @EnvironmentObject private var store: AppStore
     @State private var signedIn = Set<DriveProvider>()
     @State private var grants: [DriveGrant] = []
     @State private var login: DriveProvider?
@@ -116,7 +117,10 @@ struct DriveAccountsView: View {
                             }
                             Spacer()
                             Button("撤销") {
-                                Task { await DriveAccess.shared.revoke(config: grant.config) }
+                                Task {
+                                    await DriveAccess.shared.revoke(config: grant.config)
+                                    store.accountsChanged()
+                                }
                             }.accessibilityLabel("撤销\(grant.name)的授权设置")
                         }
                     }

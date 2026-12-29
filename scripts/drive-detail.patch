@@ -1,0 +1,135 @@
+--- a/QuarkFiles.swift
++++ b/QuarkFiles.swift
+@@ -39,14 +39,19 @@
+     private var query: String { service == .quark ? "pr=ucpro&fr=pc&uc_param_str=" : "pr=UCBrowser&fr=pc&uc_param_str=" }
+     private var referer: String { service == .quark ? "https://pan.quark.cn/" : "https://drive.uc.cn/" }
+ 
++    fileprivate func filePage(_ folder: String, page: Int) async throws -> (files: [CloudFile], count: Int, total: Int?) {
++        let answer = try await call("/file/sort?\(query)&pdir_fid=\(folder)&_page=\(page)&_size=100&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,file_name:asc")
++        let items = ((answer["data"] as? [String: Any])?["list"] as? [[String: Any]]) ?? []
++        let total = (answer["metadata"] as? [String: Any])?["_total"] as? Int
++        return (items.compactMap(Self.file), items.count, total)
++    }
++
+     func list(_ folder: String) async throws -> [CloudFile] {
+         var files: [CloudFile] = []
+         for page in 1...50 {
+-            let answer = try await call("/file/sort?\(query)&pdir_fid=\(folder)&_page=\(page)&_size=100&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,file_name:asc")
+-            let items = ((answer["data"] as? [String: Any])?["list"] as? [[String: Any]]) ?? []
+-            files += items.compactMap(Self.file)
+-            let total = ((answer["metadata"] as? [String: Any])?["_total"] as? Int) ?? files.count
+-            if items.isEmpty || files.count >= total { break }
++            let batch = try await filePage(folder, page: page)
++            files += batch.files
++            if batch.count == 0 || files.count >= (batch.total ?? files.count) { break }
+         }
+         return files
+     }
+@@ -152,14 +157,19 @@
+         let name: String
+     }
+ 
++    fileprivate func shareToken(_ link: QuarkShareLink, signed: Bool) async throws -> String {
++        let answer = try await call("/share/sharepage/token?\(query)", body: ["pwd_id": link.id, "passcode": link.passcode], signed: signed)
++        guard let stoken = (answer["data"] as? [String: Any])?["stoken"] as? String, !stoken.isEmpty else {
++            throw TVError.unsupported(L10n.text("%@ didn't open this share. The link may have expired.", name))
++        }
++        return stoken
++    }
++
+     /// The videos of a share link: the share's own folder when it holds videos, else its first folder's, a few levels
+     /// down (a series is one folder, often with one folder per season or picture format inside), in episode order.
+     /// A share is public, so listing it needs no account; `signed` reads it as the account, as saving from it does.
+     func sharedVideos(_ link: QuarkShareLink, signed: Bool = false) async throws -> (stoken: String, videos: [SharedVideo]) {
+-        let answer = try await call("/share/sharepage/token?\(query)", body: ["pwd_id": link.id, "passcode": link.passcode], signed: signed)
+-        guard let stoken = (answer["data"] as? [String: Any])?["stoken"] as? String, !stoken.isEmpty else {
+-            throw TVError.unsupported(L10n.text("%@ didn't open this share. The link may have expired.", name))
+-        }
++        let stoken = try await shareToken(link, signed: signed)
+         var folder = "0"
+         for _ in 0..<4 {
+             let items = try await shareFolder(link, stoken: stoken, folder: folder, signed: signed)
+@@ -206,16 +216,34 @@
+         throw TVError.unsupported(L10n.text("%@ couldn't save this share to your drive. Try again.", name))
+     }
+ 
++    private func sharePage(_ link: QuarkShareLink, stoken: String, folder: String, page: Int, signed: Bool) async throws
++        -> (rows: [[String: Any]], total: Int?) {
++        let answer = try await call("/share/sharepage/detail?\(query)&" + Self.form([
++            ("pwd_id", link.id), ("stoken", stoken), ("pdir_fid", folder), ("force", "0"), ("_page", String(page)),
++            ("_size", "50"), ("_fetch_total", "1"), ("_sort", "file_type:asc,file_name:asc")]), signed: signed)
++        let rows = ((answer["data"] as? [String: Any])?["list"] as? [[String: Any]]) ?? []
++        return (rows, ((answer["metadata"] as? [String: Any])?["_total"] as? NSNumber)?.intValue)
++    }
++
++    fileprivate func publicPage(_ link: QuarkShareLink, stoken: String, folder: String, page: Int) async throws
++        -> (files: [CloudFile], hasMore: Bool) {
++        guard BaiduShareLink.isToken(folder), (1...20).contains(page) else { throw TVError.invalidURL }
++        let (rows, total) = try await sharePage(link, stoken: stoken, folder: folder, page: page, signed: false)
++        let files = rows.compactMap { item -> CloudFile? in
++            guard let file = Self.file(item), BaiduShareLink.isToken(file.id),
++                  file.isFolder || file.kind == .video || item["obj_category"] as? String == "video" else { return nil }
++            return file
++        }
++        return (CloudFile.arranged(files), !rows.isEmpty && (total.map { page * 50 < $0 } ?? (rows.count == 50)))
++    }
++
+     /// Every file and folder of one folder of a share.
+     private func shareFolder(_ link: QuarkShareLink, stoken: String, folder: String, signed: Bool) async throws -> [[String: Any]] {
+         var items: [[String: Any]] = []
+         for page in 1...20 {
+-            let answer = try await call("/share/sharepage/detail?\(query)&" + Self.form([
+-                ("pwd_id", link.id), ("stoken", stoken), ("pdir_fid", folder), ("force", "0"), ("_page", String(page)),
+-                ("_size", "50"), ("_fetch_total", "1"), ("_sort", "file_type:asc,file_name:asc")]), signed: signed)
+-            let rows = ((answer["data"] as? [String: Any])?["list"] as? [[String: Any]]) ?? []
++            let (rows, count) = try await sharePage(link, stoken: stoken, folder: folder, page: page, signed: signed)
+             items += rows
+-            let total = ((answer["metadata"] as? [String: Any])?["_total"] as? NSNumber)?.intValue ?? items.count
++            let total = count ?? items.count
+             if rows.isEmpty || items.count >= total { break }
+         }
+         return items
+@@ -325,3 +353,43 @@
+         return components.url?.absoluteString ?? "https://pan.quark.cn/s/" + id
+     }
+ }
++
++/// An anonymous listing only. The token stays in memory for this share and never enters a playback address.
++public struct PublicQuarkShare: Sendable {
++    private let link: QuarkShareLink
++    private let stoken: String
++
++    public init(_ url: URL) async throws {
++        guard let link = QuarkShareLink(url: url), url.absoluteString == "https://pan.quark.cn/s/" + link.id else {
++            throw TVError.invalidURL
++        }
++        self.link = link
++        stoken = try await QuarkFiles.quark.shareToken(link, signed: false)
++    }
++
++    public func page(folder: String = "0", number: Int = 1) async throws -> (files: [CloudFile], hasMore: Bool) {
++        try Task.checkCancellation()
++        return try await QuarkFiles.quark.publicPage(link, stoken: stoken, folder: folder, page: number)
++    }
++}
++
++extension CloudFiles {
++    /// Personal files only. Quark and UC return one server page on demand instead of waiting for every page.
++    public static func browserPage(_ drive: CloudFilesDrive, folder: String, number: Int) async throws
++        -> (files: [CloudFile], hasMore: Bool) {
++        try Task.checkCancellation()
++        let service: QuarkFiles
++        switch drive {
++        case .quark: service = .quark
++        case .uc: service = .uc
++        case .alist, .local: throw TVError.invalidURL
++        default:
++            guard number == 1 else { throw TVError.invalidURL }
++            return (try await list(drive, folder: folder), false)
++        }
++        guard BaiduShareLink.isToken(folder), (1...50).contains(number) else { throw TVError.invalidURL }
++        let batch = try await service.filePage(folder, page: number)
++        let more = batch.count > 0 && (batch.total.map { number * 100 < $0 } ?? (batch.count == 100))
++        return (CloudFile.arranged(batch.files.filter { BaiduShareLink.isToken($0.id) }), more && number < 50)
++    }
++}

@@ -2,6 +2,28 @@ import AVFoundation
 import SwiftUI
 import TVCore
 
+/// Coalesce drop bursts into the existing position events without a second playback timer.
+struct MPVDropCounter {
+    private var output: UInt32?
+    private var decoder: UInt32?
+    private var nextSample = 0.0
+
+    mutating func record(_ property: String, _ value: Double?) {
+        let count = value.flatMap { UInt32(exactly: $0) }
+        switch property {
+        case "frame-drop-count": output = count
+        case "decoder-frame-drop-count": decoder = count
+        default: break
+        }
+    }
+
+    mutating func sample(at now: Double) -> Int? {
+        guard now >= nextSample, output != nil || decoder != nil else { return nil }
+        nextSample = now + 1
+        return Int(output ?? 0) + Int(decoder ?? 0)
+    }
+}
+
 // A session owns one layer and one mpv core. A retired session cannot wake a new episode.
 @MainActor
 @Observable
@@ -37,6 +59,14 @@ final class CompatibilityPlayer {
         func disableVideoForProbe() { player.setProperty("vid", "no") }
     #endif
     private(set) var tracks: [MPVTrack] = []
+    private(set) var videoWidth: Int?
+    private(set) var videoHeight: Int?
+    private(set) var hdr: String?
+    private(set) var hardwareDecoder: String?
+    private(set) var droppedFrames: Int?
+    @ObservationIgnored private var drops = MPVDropCounter()
+    var videoCodec: String? { tracks.first { $0.kind == .video && $0.selected }?.format }
+    var audioCodec: String? { tracks.first { $0.kind == .audio && $0.selected }?.format }
     private(set) var duration = 0.0
     @ObservationIgnored private(set) var position = 0.0
     @ObservationIgnored private(set) var buffered = 0.0
@@ -73,12 +103,19 @@ final class CompatibilityPlayer {
         return stamp > frameCutoff && CACurrentMediaTime() - stamp < 2
     }
 
-    func start(_ input: Input, offset: Double, speed: Float, volume: Double) throws {
+    func start(
+        _ input: Input, offset: Double, speed: Float, volume: Double, live: Bool = false, drive: Bool = false
+    ) throws {
         player.onEvent = { [weak self] event in
             DispatchQueue.main.async { [weak self] in self?.handle(event) }
         }
+        let container: MPVOpening.Input
+        switch input {
+        case .bytes(_, let name): container = .bytes(name)
+        case .playlist: container = .playlist
+        }
         do {
-            try player.start(logLevel: "error")
+            try player.start(logLevel: "error", opening: MPVOpening(live: live, drive: drive, input: container))
         } catch {
             stop()
             Task { await input.close() }
@@ -90,8 +127,12 @@ final class CompatibilityPlayer {
         #if DEBUG && targetEnvironment(simulator)
             player.observe("mute", flag: true)
         #endif
-        for value in ["duration", "time-pos", "demuxer-cache-time"] { player.observe(value) }
-        player.observeText("track-list")
+        // Synchronous mpv reads during video output setup can deadlock the main thread.
+        for value in [
+            "duration", "time-pos", "demuxer-cache-time", "video-params/w", "video-params/h",
+            "frame-drop-count", "decoder-frame-drop-count",
+        ] { player.observe(value) }
+        for name in ["track-list", "video-params/gamma", "hwdec-current"] { player.observeText(name) }
         switch input {
         case .bytes(let bytes, let name):
             audioFile = CloudFile.kind(of: name) == .audio
@@ -119,6 +160,15 @@ final class CompatibilityPlayer {
             seekDestination = nil
             report?(.restarted(destination))
             return
+        case .property("video-params/w", let value):
+            videoWidth = value.flatMap { $0 > 0 ? Int(exactly: $0) : nil }
+            return
+        case .property("video-params/h", let value):
+            videoHeight = value.flatMap { $0 > 0 ? Int(exactly: $0) : nil }
+            return
+        case .property(let name, let value) where name == "frame-drop-count" || name == "decoder-frame-drop-count":
+            drops.record(name, value)
+            return
         case .property(let name, let value):
             guard let value, value.isFinite else { return }
             switch name {
@@ -132,6 +182,9 @@ final class CompatibilityPlayer {
             case "duration": duration = max(0, value)
             case "time-pos":
                 position = max(0, value)
+                if let count = drops.sample(at: CACurrentMediaTime()), hasVideo, count != droppedFrames {
+                    droppedFrames = count
+                }
                 return
             case "demuxer-cache-time":
                 buffered = max(0, value)
@@ -143,7 +196,18 @@ final class CompatibilityPlayer {
             }
         case .text("track-list", let json):
             tracks = MPVTrack.list(json)
+            if !hasVideo { droppedFrames = nil }
             if !muted, !hasVideo, requirement != .audioOnly { requireNewFrame() }
+        case .text("video-params/gamma", let value):
+            switch value?.lowercased() {
+            case "pq": hdr = "HDR · PQ"
+            case "hlg": hdr = "HDR · HLG"
+            default: hdr = nil
+            }
+            return
+        case .text("hwdec-current", let value):
+            hardwareDecoder = value == "no" || value?.isEmpty == true ? nil : value
+            return
         case .endFile(let reason, let error):
             if error != nil { report?(.failed) } else if reason == 0 { report?(.finished) }
             return
@@ -196,6 +260,7 @@ final class CompatibilityPlayer {
 
 struct CompatibilitySurface: UIViewRepresentable {
     let session: CompatibilityPlayer
+    let framing: PlayerFraming
 
     final class Surface: UIView {
         weak var session: CompatibilityPlayer?
@@ -214,11 +279,15 @@ struct CompatibilitySurface: UIViewRepresentable {
         let view = Surface()
         view.isUserInteractionEnabled = false
         view.session = session
+        session.layer.videoGravity = framing.gravity
+        view.clipsToBounds = true
         view.layer.addSublayer(session.layer)
         return view
     }
 
-    func updateUIView(_ view: Surface, context: Context) {}
+    func updateUIView(_ view: Surface, context: Context) {
+        if session.layer.videoGravity != framing.gravity { session.layer.videoGravity = framing.gravity }
+    }
 
     static func dismantleUIView(_ view: Surface, coordinator: ()) {
         if let session = view.session, session.layer.superlayer === view.layer {

@@ -37,6 +37,11 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("片源")
                 NavigationLink {
+                    SpiderGatewayView()
+                } label: {
+                    Label("安卓网关", systemImage: "network")
+                }
+                NavigationLink {
                     DriveAccountsView()
                 } label: {
                     Label("网盘账号", systemImage: "person.crop.circle.badge.checkmark")
@@ -56,7 +61,7 @@ struct SettingsView: View {
             } header: {
                 Text("播放")
             } footer: {
-                Text("自动模式下，网盘点播优先使用 mpv，普通视频、直播和隔空播放优先使用系统内核。手动选择后将固定使用所选内核。")
+                Text("自动模式下，根据视频格式、线路表现和音轨选择内核。直播和隔空播放优先使用系统内核。手动选择后将固定使用所选内核。")
             }
             Section {
                 Button {
@@ -78,7 +83,7 @@ struct SettingsView: View {
                     Button("清理", role: .destructive) { clear() }
                     Button("取消", role: .cancel) {}
                 } message: {
-                    Text("将清理海报、首页内容和临时搜索结果。订阅、网盘账号、收藏、历史记录和片头片尾设置都会保留。")
+                    Text("将清理海报、首页内容、搜索结果、影片详情和临时播放地址。订阅、网盘账号、收藏、历史记录和片头片尾设置都会保留。")
                 }
             } header: {
                 Text("存储")
@@ -117,7 +122,7 @@ struct SettingsView: View {
         guard let before = cacheBytes, !clearing else { return }
         clearing = true
         Task {
-            await store.client.recentSearch.clear()
+            await store.clearReadCaches()
             let remaining = await PosterLoader.shared.clearCache()
             cacheBytes = remaining
             result =

@@ -17,11 +17,72 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def gateway_authorized(self):
+        return (self.headers.get("Authorization") == "Bearer fixture-only"
+                and self.headers.get("X-Marco-Gateway-Protocol") == "marco-spider-gateway-v1"
+                and not self.headers.get("Cookie"))
+
+    def do_POST(self):
+        if self.path != "/marco-gateway/v1/invoke" or not self.gateway_authorized():
+            return self.send_error(403)
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 < size <= 2048:
+            return self.send_error(400)
+        received = json.loads(self.rfile.read(size))
+        if received != {
+            "protocol": "marco-spider-gateway-v1", "action": "play",
+            "site": {"type": 3, "key": "jar", "api": "csp_LocalVideo"},
+            "params": {"id": "episode", "flag": "main"}
+        }:
+            return self.send_error(400)
+        url = "http://127.0.0.1:18746/marco-gateway/v1/proxy?token=fixture-only&id=file"
+        body = json.dumps({"ok": True, "data": {"parse": 0, "url": url}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         uri = urllib.parse.urlsplit(self.path)
-        if uri.path == "/hls-count":
+        if self.path == "/marco-gateway/v1/health":
+            if not self.gateway_authorized():
+                return self.send_error(403)
+            content = "application/json"
+            body = b'{"ok":true,"protocol":"marco-spider-gateway-v1","deviceName":"Fixture"}'
+        elif self.path == "/marco-gateway/v1/proxy?id=file":
+            if self.headers.get("Authorization") != "Bearer fixture-only":
+                return self.send_error(403)
+            content = "application/vnd.apple.mpegurl"
+            body = (b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n"
+                    b"/gateway-segment.ts\n#EXT-X-ENDLIST\n")
+        elif self.path == "/gateway-segment.ts":
+            if self.headers.get("Authorization") or self.headers.get("Cookie"):
+                return self.send_error(403)
+            content = "video/mp2t"
+            body = b"no pairing data"
+        elif uri.path == "/hls-count":
             content = "application/json"
             body = json.dumps(Handler.requests).encode()
+        elif uri.path == "/prepare":
+            episode = urllib.parse.parse_qs(uri.query).get("play", [""])[0]
+            Handler.requests["prepare/" + episode] += 1
+            if episode != "current":
+                return self.send_error(400)
+            content = "application/json"
+            body = b'{"parse":0,"url":"/prepare/current.m3u8"}'
+        elif uri.path.startswith("/prepare/"):
+            Handler.requests[uri.path[1:]] += 1
+            if uri.path == "/prepare/current.m3u8":
+                content = "application/vnd.apple.mpegurl"
+                body = (b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                        + b"".join(f"#EXTINF:4.0,\n{n}.ts\n".encode() for n in range(5))
+                        + b"#EXT-X-ENDLIST\n")
+            elif re.fullmatch("/prepare/[0-4][.]ts", uri.path):
+                content = "video/mp2t"
+                body = Path(__file__).with_name("Opening.ts").read_bytes()
+            else:
+                return self.send_error(404)
         elif uri.path.startswith("/hls/") or re.fullmatch(r"/[\da-fA-F-]{36}/media", uri.path):
             plugin = uri.path.endswith("/media")
             target = urllib.parse.urlsplit(urllib.parse.parse_qs(uri.query)["url"][0]) if plugin else uri

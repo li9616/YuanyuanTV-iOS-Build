@@ -11,10 +11,66 @@
         private static let parsing = NSLock()
         let subscription: TVCore.Subscription
         let sites: [String: TVCore.Site]
+        let archive: URL?
+        private let adapters: [String: SourceAdapter]
+        private let directoryLock = NSLock()
+        private var directories: [String: PublicCatalogSearch] = [:]
+        private static let directoryFields: Set<String> = [
+            "key", "name", "type", "api", "searchable", "quickSearch", "changeable", "filterable", "ext", "timeout",
+        ]
+
+        private static func canAdapt(_ source: TVCore.Site) -> Bool {
+            let raw = source.raw
+            return source.type == 3 && source.runtime == .jar && raw["jar"] == nil
+                && raw["header"] == nil && raw["headers"] == nil && raw["cookie"] == nil
+                && (raw["playUrl"] == nil || raw["playUrl"]?.string == "")
+        }
 
         private init(_ plugins: Subscription.Plugins) throws {
             subscription = try TVCore.Subscription.parse(plugins.data, origin: plugins.origin)
             sites = Dictionary(subscription.sites.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+            archive = subscription.spiderURL.flatMap { Catalog.webURL($0.absoluteString) }
+            adapters = sites.compactMapValues { source in
+                let raw = source.raw
+                guard Self.canAdapt(source) else { return nil }
+                let options = raw["ext"]?.object ?? [:]
+                return SourceAdapter(
+                    api: source.api, origin: plugins.origin, address: raw["ext"]?.string,
+                    options: options.mapValues { $0.string ?? "" })
+            }
+        }
+
+        func adapter(for key: String) -> SourceAdapter? {
+            directoryLock.lock()
+            defer { directoryLock.unlock() }
+            return directories[key].map(SourceAdapter.directory) ?? adapters[key]
+        }
+
+        func observeSearch(_ movies: [Movie], for key: String) {
+            guard !movies.isEmpty, let source = sites[key], Self.canAdapt(source),
+                adapters[key] == nil || adapters[key] == .wogg,
+                source.raw.keys.allSatisfy(Self.directoryFields.contains)
+            else { return }
+            var declared: [String]?
+            if let ext = source.raw["ext"],
+                !(source.api == "csp_WoGGGuard" && ext.object?.keys.sorted() == ["Cloud-drive"])
+            {
+                guard let options = ext.object,
+                    options.keys.allSatisfy({ $0 == "site" || ($0 == "filter" && source.api == "csp_Wogg") }),
+                    let site = options["site"]
+                else { return }
+                if let sites = site.array {
+                    guard sites.count <= 20, sites.allSatisfy({ $0.string != nil }) else { return }
+                    declared = sites.compactMap(\.string)
+                } else {
+                    declared = [site.string ?? ""]
+                }
+            }
+            let profile = PublicCatalogSearch(
+                api: source.api, key: key, origin: subscription.origin, declared: declared, movies: movies)
+            directoryLock.lock()
+            defer { directoryLock.unlock() }
+            directories[key] = profile
         }
 
         static func load(_ plugins: Subscription.Plugins, revision: NSUUID) throws -> PluginDocument {
@@ -33,12 +89,22 @@
         func warmPlugin() async {
             // A cold index is opening its own JAR now. Don't start a second spider for a future search.
             if let home = homeStation, home.site?.plugin == .jar, home.site?.indexOnly == true,
-                home.plugins != nil, !home.prefersPublicCharts, await home.cachedHome() == nil
+                home.plugins != nil, !home.usesSpiderGateway, !home.prefersPublicCharts, await home.cachedHome() == nil
             {
                 return
             }
-            for station in await warmUpCandidates {
+            var candidates = await warmUpCandidates
+            if homeStation?.site?.indexOnly == true,
+                !history.prefix(8).contains(where: { $0.listing.origin.feedID == homeStation?.id.feedID }),
+                let index = candidates.firstIndex(where: { $0.sourceAdapter == .wogg })
+            {
+                // Prefer the drive on a new feed, while keeping measured fast hits ahead of it.
+                let drive = candidates.remove(at: index)
+                candidates = await SearchHealth.shared.ordered([drive] + candidates)
+            }
+            for station in candidates {
                 guard !Task.isCancelled else { return }
+                if station.id != selection, station.sourceAdapter?.directSearch == true { continue }
                 guard let client = try? station.pluginClient(), PluginWarmUp.eligible(client.site) else { continue }
                 await PluginWarmUp.start(client, revision: station.revision)
                 return
@@ -47,8 +113,25 @@
     }
 
     extension Station {
+        var runtimeLabel: String? {
+            guard let site, let plugin = site.plugin else { return nil }
+            guard plugins != nil else { return plugin.name }
+            if usesSpiderGateway { return "安卓网关" }
+            #if os(iOS) || os(tvOS)
+                if plugin == .python && !EmbeddedPythonHost.available { return "缺少 Python" }
+                if plugin == .catPawOpen && !EmbeddedNodeHost.available { return "缺少 Node.js" }
+            #endif
+            // Never parse a subscription or start a runtime while scrolling the source list.
+            if plugin == .jar, let doc = PluginDocument.cache.object(forKey: revision as NSUUID),
+                doc.archive == site.api, doc.adapter(for: site.key)?.directSearch == true
+            {
+                return "JAR · 支持直搜"
+            }
+            return plugin.name
+        }
+
         var pluginProgress: PluginPreparation.Snapshot? {
-            guard let plugins, let key = site?.key,
+            guard !usesSpiderGateway, let plugins, let key = site?.key,
                 let source = PluginDocument.cache.object(forKey: revision as NSUUID)?.sites[key]
             else { return nil }
             return PluginPreparation.snapshot(site: source, origin: plugins.origin)
@@ -67,8 +150,15 @@
             switch (kind, source.runtime) {
             case (.jar, .jar):
                 url = try source.pluginURL(origin: document.origin, fallback: document.spiderURL)
-            case (.javascript, .javascript):
+            case (.javascript, .javascript) where !source.isCatPawOpen:
                 url = try source.scriptURL(origin: document.origin)
+            #if os(iOS) || os(tvOS)
+                case (.python, .python) where EmbeddedPythonHost.available,
+                    (.catPawOpen, .javascript) where source.isCatPawOpen && EmbeddedNodeHost.available:
+                    url = try source.scriptURL(origin: document.origin)
+                case (.python, .python), (.catPawOpen, .unsupported):
+                    throw MediaError("当前安装包缺少此站点的运行环境。")
+            #endif
             default:
                 throw MediaError("插件类型已改变，请更新订阅。")
             }
@@ -94,11 +184,17 @@
             return forPlayback ? client.applying(document) : client
         }
 
-        var supportsPanSearch: Bool {
-            guard site?.plugin == .jar, let key = site?.key, let plugins,
-                let parsed = try? PluginDocument.load(plugins, revision: revision as NSUUID)
-            else { return false }
-            return parsed.sites[key]?.api == "csp_S_zpsGuard"
+        private var adapterDocument: PluginDocument? {
+            guard let site, site.plugin == .jar, !usesSpiderGateway, let plugins, case .site(_, let key) = id,
+                key == site.key, let document = try? PluginDocument.load(plugins, revision: revision as NSUUID),
+                document.subscription.origin == plugins.origin, document.archive == site.api
+            else { return nil }
+            return document
+        }
+
+        var sourceAdapter: SourceAdapter? {
+            guard let key = site?.key else { return nil }
+            return adapterDocument?.adapter(for: key)
         }
 
         func pluginPage(
@@ -149,6 +245,9 @@
             }
             try Task.checkCancellation()
             let movies = Self.movies(result)
+            if case .search(_, 1) = action, let key = site?.key {
+                adapterDocument?.observeSearch(movies, for: key)
+            }
             return Page(
                 movies: movies, categories: Self.categories(result.categories),
                 hasMore: !movies.isEmpty && page < result.pageCount)
@@ -176,7 +275,7 @@
             return result.videos.filter { ids.insert($0.id).inserted }.map { Movie(plugin: $0) }
         }
 
-        private static func categories(_ options: [TVCore.Category]) -> [Category] {
+        static func categories(_ options: [TVCore.Category]) -> [Category] {
             var ids = Set<String>()
             return options.filter { !$0.id.isEmpty && ids.insert($0.id).inserted }.map { category in
                 Category(
@@ -197,6 +296,57 @@
                 id: id, name: episode.name, address: episode.value,
                 flag: flag, videoID: episode.videoID)
             return try await pluginClient(forPlayback: true).playback(entry)
+        }
+    }
+
+    extension MediaClient {
+        func adaptedPage(at station: Station, for action: Catalog.Action, filters: [String: String]) async throws
+            -> Page?
+        {
+            try Task.checkCancellation()
+            guard filters.isEmpty else { return nil }
+            guard let adapter = station.sourceAdapter, adapter.directSearch else { return nil }
+            let request: Catalog.Action
+            switch (adapter, action) {
+            case (.pan, .category(let id, 1)): return try PanSearch.folder(id)
+            case (.bili, .detail), (.cms, .detail): request = action
+            case (_, .search(let term, let number)): request = .search(NovelScript.simplified.convert(term), number)
+            default: return nil
+            }
+            // Reserve time for the original spider when a public endpoint stalls or changes format.
+            do {
+                let result = try await withThrowingTaskGroup(of: Page?.self) { group in
+                    defer { group.cancelAll() }
+                    group.addTask { try await adapter.page(request, client: self) }
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(3))
+                        return nil
+                    }
+                    return try await group.next() ?? nil
+                }
+                try Task.checkCancellation()
+                return result
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                return nil
+            }
+        }
+
+        func adaptedPlayback(at station: Station, episode: Episode) async throws -> PlaybackTarget? {
+            try Task.checkCancellation()
+            guard let adapter = station.sourceAdapter, adapter.canPlay(episode) else { return nil }
+            if adapter == .bili, let web = episode.webPage {
+                do {
+                    return .media(try await BiliSource.stream(episode.value, client: self), fallback: web)
+                } catch {
+                    try Task.checkCancellation()
+                    return .web(web)
+                }
+            }
+            guard let url = Catalog.webURL(episode.value) else { return nil }
+            return .media(url)
         }
     }
 

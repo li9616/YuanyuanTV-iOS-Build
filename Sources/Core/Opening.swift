@@ -1,6 +1,37 @@
 import Foundation
 
 struct Opening {
+    struct DirectProbe {
+        private var failures = 0
+        private var retry: ContinuousClock.Instant?
+
+        func allowed(at now: ContinuousClock.Instant = .now) -> Bool { retry.map { now >= $0 } ?? true }
+
+        mutating func record(success: Bool, at now: ContinuousClock.Instant = .now) {
+            failures = success ? 0 : failures + 1
+            retry = failures >= 2 ? now + .seconds(600) : nil
+        }
+    }
+
+    static func canPrefetch(live: Bool, drive: Bool, resume: Double, intro: Int) -> Bool {
+        !live && !drive && resume == 0 && intro == 0
+    }
+
+    static func fastStart(live: Bool, drive: Bool, constrained: Bool, starts: Int, stalls: Int, failures: Int) -> Bool {
+        !live && !drive && !constrained && starts >= 2 && stalls * 4 < starts && failures * 5 < starts
+    }
+
+    static func format(_ name: String) -> String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return ["mkv", "mka", "avi", "flv", "webm", "wmv", "ts", "m2ts", "m3u8", "mp4", "m4v", "mov"].contains(ext)
+            ? ext : "other"
+    }
+
+    static func prefersMPV(name: String, drive: Bool, complexTracks: Bool = false, remembered: Bool? = nil) -> Bool {
+        if let remembered { return remembered }
+        return drive || complexTracks || ["mkv", "mka", "avi", "webm", "wmv", "m2ts"].contains(format(name))
+    }
+
     struct Picture {
         enum Requirement {
             case audioOnly, video, driveVideo

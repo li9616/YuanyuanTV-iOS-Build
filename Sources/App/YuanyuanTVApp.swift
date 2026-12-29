@@ -38,6 +38,9 @@ final class AppStore: ObservableObject {
     @Published private(set) var client = MediaClient()
 
     private var warming: Task<Void, Never>?
+    @Published private(set) var accountSession = UUID()
+    var preparation: PlaybackPreparation?
+
     private let location: URL
     private let files = DispatchQueue(label: "com.yuanyuan.tv.ios.library", qos: .userInitiated)
     private var canWrite = false
@@ -50,6 +53,7 @@ final class AppStore: ObservableObject {
         #endif
         self.location = location
         self.client = makeClient()
+        _ = PlaybackNetwork.shared
         WebSniff.install(WKWebSniffer())
         files.async {
             let result = Result { try Library.read(from: location) }
@@ -73,8 +77,22 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func cancelPreparation() {
+        preparation?.cancel()
+        preparation = nil
+    }
+
+    func clearReadCaches() async {
+        cancelPreparation()
+        await client.clearMemory()
+    }
+
     func accountsChanged() {
+        cancelPreparation()
+        accountSession = UUID()
+        let old = client
         client = makeClient()
+        Task { await old.clearMemory() }
         warmUp()
     }
 
@@ -121,6 +139,12 @@ final class AppStore: ObservableObject {
                     Task { await PluginVersions.shared.retire(feed.version, revision: feed.revision) }
                 }
                 SearchHealth.shared.remove(revision: feed.revision)
+                PlaybackQuality.shared.remove(revision: feed.revision)
+                if preparation?.key.detail.revision == feed.revision { cancelPreparation() }
+                Task { [client] in
+                    await client.detailCache.remove { $0.revision == feed.revision }
+                    await client.streamCache.remove { $0.detail.revision == feed.revision }
+                }
                 let stale = library.stations.filter { $0.revision == feed.revision }.compactMap(\.homeKey)
                 Task.detached(priority: .utility) {
                     for key in stale { AnswerCache.shared.remove(key) }
@@ -194,6 +218,12 @@ struct RootView: View {
                 .tabItem { Label("直播", systemImage: "play.tv.fill") }.tag(Pane.live)
             stack(SettingsView())
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(Pane.settings)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            Task { await store.clearReadCaches() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            store.cancelPreparation()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             store.warmUp()
@@ -343,7 +373,9 @@ struct MovieGrid: View {
             let missing = movies.filter { $0.poster == nil && supplemented[$0.id] == nil }
             guard !missing.isEmpty else { return }
             let page = Page(movies: missing, categories: [], hasMore: false)
-            guard let filled = try? await store.client.fillingPosters(page, site: site), !Task.isCancelled else {
+            guard let filled = try? await store.client.fillingPosters(page, site: site, station: station),
+                !Task.isCancelled
+            else {
                 return
             }
             supplemented.merge(filled.movies.compactMap { $0.poster == nil ? nil : ($0.id, $0) }) { _, new in new }

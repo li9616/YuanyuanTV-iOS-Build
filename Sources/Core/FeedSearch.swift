@@ -4,25 +4,35 @@ import Foundation
     import TVCore
 #endif
 
-// Only the most recent successful first page per station stays in this client.
+// Switching between recent titles shares the same bounded first-page cache.
 actor RecentSearch {
+    private struct Key: Hashable {
+        let station: Origin
+        let keyword: String
+    }
+
     private struct Hit {
         let revision: UUID
-        let keyword: String
         let page: Page
         let expires: ContinuousClock.Instant
     }
-    private var hits: [Origin: Hit] = [:]
+    private var hits: [Key: Hit] = [:]
     private var clearedAt: ContinuousClock.Instant?
+    // Several category-only Bili spiders issue exactly the same public first-page search.
+    nonisolated let bili = RequestCache<String, Page>(limit: 3, ttl: .seconds(3)) { page in
+        guard !page.movies.isEmpty, let data = try? JSONEncoder().encode(page) else { return false }
+        return data.count <= 256 * 1024
+    }
 
-    func clear() {
+    func clear() async {
         clearedAt = .now
         hits.removeAll()
+        await bili.clear()
     }
 
     func page(at station: Station, keyword: String, now: ContinuousClock.Instant = .now) -> Page? {
-        guard station.canSearch, let hit = hits[station.id], hit.revision == station.revision,
-            hit.expires > now, hit.keyword == keyword
+        guard station.canSearch, let hit = hits[Key(station: station.id, keyword: keyword)],
+            hit.revision == station.revision, hit.expires > now
         else { return nil }
         return hit.page
     }
@@ -36,8 +46,8 @@ actor RecentSearch {
             !page.movies.contains(where: { $0.action != nil || !$0.lines.isEmpty }),
             let bytes = try? JSONEncoder().encode(page), bytes.count <= 256 * 1024
         else { return }
-        hits[station.id] = Hit(
-            revision: station.revision, keyword: keyword, page: page, expires: now + .seconds(120))
+        hits[Key(station: station.id, keyword: keyword)] = Hit(
+            revision: station.revision, page: page, expires: now + .seconds(120))
         if hits.count > 64, let oldest = hits.min(by: { $0.value.expires < $1.value.expires }) {
             hits[oldest.key] = nil
         }
@@ -98,8 +108,20 @@ extension MediaClient {
         }
         guard !pending.isEmpty, !Task.isCancelled else { return }
         #if canImport(TVCore)
-            let direct = Set(
-                pending.lazy.filter { $0.site?.plugin == nil || $0.supportsPanSearch }.prefix(2).map(\.id))
+            var preferred = [Origin]()
+            var other = [Origin]()
+            for station in pending {
+                let adapter = station.sourceAdapter
+                if case .pan = adapter {
+                    preferred.append(station.id)
+                    if preferred.count == 2 { break }
+                } else if other.count < 2,
+                    station.site?.plugin == nil || station.usesSpiderGateway || adapter?.directSearch == true
+                {
+                    other.append(station.id)
+                }
+            }
+            let direct = Set((preferred + other).prefix(2))
         #else
             let direct = Set<Origin>()
         #endif
@@ -194,14 +216,21 @@ extension MediaClient {
             try Task.checkCancellation()
             await SearchHealth.shared.record(
                 station, count: page.movies.count,
-                seconds: start.duration(to: .now) / .seconds(1), failed: false)
+                seconds: start.duration(to: .now) / .seconds(1), failed: false, firstPage: number == 1)
             if number == 1 { await recentSearch.save(page, at: station, keyword: keyword, started: start) }
             return page
         } catch {
             try Task.checkCancellation()
+            #if canImport(TVCore)
+                let incompatible =
+                    error is PluginClassMissing || (error as? PluginIncompatible)?.unsupportedRuntime == true
+            #else
+                let incompatible = false
+            #endif
             await SearchHealth.shared.record(
                 station, count: 0,
-                seconds: start.duration(to: .now) / .seconds(1), failed: true)
+                seconds: start.duration(to: .now) / .seconds(1), failed: true,
+                incompatible: incompatible, firstPage: number == 1)
             throw error
         }
     }

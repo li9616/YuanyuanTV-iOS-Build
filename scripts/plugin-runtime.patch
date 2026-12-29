@@ -301,10 +301,10 @@
 -                Diagnostics.shared.record(.info, "jar.warm", "source=\(client.site.key) failed: \(error.localizedDescription)")
 -            }
 +        guard let archive = try? client.site.pluginURL(origin: client.origin, fallback: client.jarURL) else { return }
-+        let id = revision.uuidString + "\n" + archive.absoluteString + "\n" + CloudDriveAccounts.revision
++        let id = [revision.uuidString, archive.absoluteString, client.site.key, CloudDriveAccounts.revision].joined(separator: "\n")
 +        guard !opened.withLock({ $0.contains(id) }) else { return }
 +        let conditions = await current()
-+        guard conditions.allowsWarmUp, !Task.isCancelled, opened.withLock({ $0.insert(id).inserted }) else { return }
++        guard conditions.allowsWarmUp, !Task.isCancelled, PluginPreparation.active(origin: client.origin).isEmpty, opened.withLock({ $0.insert(id).inserted }) else { return }
 +        let began = ContinuousClock.now
 +        do {
 +            try await client.warmPlugin()

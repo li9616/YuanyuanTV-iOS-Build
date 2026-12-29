@@ -2,6 +2,8 @@ import Foundation
 
 @MainActor
 final class SearchHealth {
+    enum Outcome: String, Codable { case results, empty, failed, incompatible }
+
     static let shared = SearchHealth()
     private let key = "searchHealth.v1"
     private let defaults: UserDefaults
@@ -11,6 +13,7 @@ final class SearchHealth {
     private struct Entry: Codable {
         var successes = 0
         var failures = 0
+        var outcome: Outcome?
         var lastBonus = 0.0
         var updated = Date()
 
@@ -41,9 +44,19 @@ final class SearchHealth {
         }.sorted { $0.1 > $1.1 }.map(\.0)
     }
 
-    func record(_ source: Station, count: Int, seconds: Double, failed: Bool) {
+    func lastSearch(at source: Station) -> Outcome? {
+        id(source).flatMap { entries[$0]?.outcome }
+    }
+
+    func record(
+        _ source: Station, count: Int, seconds: Double, failed: Bool,
+        incompatible: Bool = false, firstPage: Bool = true
+    ) {
         guard let id = id(source) else { return }
         var entry = entries[id] ?? Entry()
+        if firstPage {
+            entry.outcome = failed ? (incompatible ? .incompatible : .failed) : (count > 0 ? .results : .empty)
+        }
         if failed {
             entry.failures += 1
             entry.lastBonus = -12

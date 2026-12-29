@@ -9,7 +9,18 @@ import Foundation
 #endif
 
 struct Site: Codable, Hashable, Sendable {
-    enum Plugin: String, Codable, Sendable { case jar, javascript }
+    enum Plugin: String, Codable, Sendable {
+        case jar, javascript, python, catPawOpen
+
+        var name: String {
+            switch self {
+            case .jar: return "JAR"
+            case .javascript: return "JavaScript"
+            case .python: return "Python"
+            case .catPawOpen: return "猫源 · Node.js"
+            }
+        }
+    }
     var key: String
     var name: String
     var api: URL
@@ -49,6 +60,7 @@ struct Episode: Codable, Hashable, Sendable {
     var videoID: String?
     var flag: String?
     var headers: [String: String]?
+    var gatewayRevision: UUID?
 }
 
 struct Category: Codable, Hashable, Sendable {
@@ -222,6 +234,25 @@ enum Catalog {
             guard !address.isEmpty else { return nil }
             let path = address.lowercased().components(separatedBy: "?")[0]
             let js = path.hasSuffix(".js") || path.hasSuffix(".mjs")
+            let script: String
+            let kind: Site.Plugin?
+            if let route = item["catPawOpen"] {
+                guard let value = route as? String, validCatPawRoute(value) else { return nil }
+                script = address
+                kind = .catPawOpen
+            } else if js {
+                script = address
+                kind = .javascript
+            } else if path.hasSuffix(".py") || address.hasPrefix("py_") {
+                script = address.hasPrefix("py_") ? string(item["ext"]) : address
+                guard let url = webURL(script, relativeTo: base), url.pathExtension.lowercased() == "py" else {
+                    return nil
+                }
+                kind = .python
+            } else {
+                script = ""
+                kind = nil
+            }
             let jar = string(item["jar"])
             let fields = (jar.isEmpty ? spider : jar).components(separatedBy: ";md5;")
             let archive = fields[0]
@@ -233,9 +264,11 @@ enum Catalog {
             let native =
                 jar.isEmpty && (path == "csp_kan360" || path == "csp_tuxiaobei")
                 && FeedPreset.fish.matches(base) && !requiresHeaders(item) && string(item["playUrl"]).isEmpty
-            if js || (!native && !archive.isEmpty && !path.contains(".py") && !path.hasSuffix(".yxjs")) {
-                guard !key.isEmpty, item["catPawOpen"] == nil,
-                    let url = webURL(js ? address : archive, relativeTo: base)
+            if kind != nil
+                || (!native && !archive.isEmpty && !path.contains(".py")
+                    && !path.hasSuffix(".yxjs") && !path.hasSuffix(".yxpy"))
+            {
+                guard !key.isEmpty, let url = webURL(kind == nil ? archive : script, relativeTo: base)
                 else { return nil }
                 let charts =
                     indexOnly && jar.isEmpty && !requiresHeaders(item)
@@ -244,7 +277,7 @@ enum Catalog {
                         || (key == "Douban" && path == "csp_newdoubanguard" && FeedPreset.wang.matches(base)))
                 return Site(
                     key: key, name: name.isEmpty ? key : name, api: url, type: type,
-                    plugin: js ? .javascript : .jar, pluginMD5: js ? nil : md5, searchable: searchable,
+                    plugin: kind ?? .jar, pluginMD5: kind == nil ? md5 : nil, searchable: searchable,
                     indexOnly: indexOnly, push: key == "push_agent" || path.hasPrefix("csp_push"),
                     publicCharts: charts ? true : nil)
             }
@@ -269,6 +302,15 @@ enum Catalog {
         return Site(
             key: key.isEmpty ? api.absoluteString : key, name: name.isEmpty ? api.host ?? key : name,
             api: api, type: type, ext: ext, searchable: searchable, indexOnly: indexOnly)
+    }
+
+    private static func validCatPawRoute(_ route: String) -> Bool {
+        guard route.hasPrefix("/spider/"), let path = route.removingPercentEncoding,
+            !path.contains("\\"), !path.contains("?"), !path.contains("#"),
+            path.rangeOfCharacter(from: .controlCharacters) == nil
+        else { return false }
+        let segments = path.split(separator: "/")
+        return segments.count >= 3 && !segments.contains(".") && !segments.contains("..")
     }
 
     static func request(_ site: Site, _ action: Action) throws -> URL {

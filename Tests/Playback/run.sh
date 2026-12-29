@@ -69,8 +69,11 @@ grep -q '^player-live playing$' "$report"
 grep -q '^ordered library writes$' "$report"
 grep -q '^Java frame$' "$report"
 grep -q '^JavaScript frame$' "$report"
+grep -Fqx 'Python, CatPawOpen and gateway' "$report"
 grep -q '^HLS frame$' "$report"
 grep -q '^HLS playlist fetched once$' "$report"
+grep -Fqx 'current episode prepared once, adapter reused' "$report"
+grep -Fqx 'next episode resolved only after completion' "$report"
 for route in plain guarded retry refused html; do
   grep -q "^HLS $route frame$" "$report"
 done

@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -128,6 +129,8 @@ public final class HostSearch {
             .put("key", "chosen").put("session", "chosen");
         var runtime = SharedPluginRuntime.open(input);
         try {
+            checkWarmDuringSearch(runtime, input, root);
+            checkTrimDuringProxyRecovery(runtime);
             runtime.request(input.put("params", new JSONObject().put("ids", "share")));
             for (int i = 0; i < 30; i++) {
                 String key = "search-" + i;
@@ -139,6 +142,46 @@ public final class HostSearch {
             if (!result.optString("url").endsWith("Tide.mp4")) throw new AssertionError("Search evicted open detail");
             if (runtime.trim() != 24) throw new AssertionError("Unexpected session limit or incomplete trim");
         } finally { runtime.close(); }
+    }
+
+    private static void checkWarmDuringSearch(SharedPluginRuntime runtime, JSONObject input, Path root) throws Exception {
+        var warm = new JSONObject(input.toString()).put("key", "busy-search").put("session", "busy-search")
+            .put("cache", root.resolve("busy-search").toString()).put("params", new JSONObject().put("_warm", "true"));
+        if (!"{}".equals(runtime.request(warm))) throw new AssertionError("Warm-up executed a plugin action");
+        var started = new java.util.concurrent.atomic.AtomicLong();
+        var search = new JSONObject(warm.toString()).put("params", new JSONObject().put("wd", "Tide")
+            .put("_deadline", 10).put("_stopAt", (Object)started));
+        var request = new FutureTask<>(() -> runtime.request(search));
+        new Thread(request, "search-fixture").start();
+        try {
+            long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (started.get() == 0 && !request.isDone() && System.nanoTime() < limit) Thread.sleep(10);
+            if (started.get() == 0 || request.isDone()) throw new AssertionError("Search did not start");
+            if (!"{}".equals(runtime.request(warm)) || request.isDone()) throw new AssertionError("Warm-up queued behind search");
+        } finally {
+            request.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void checkTrimDuringProxyRecovery(SharedPluginRuntime runtime) throws Exception {
+        var current = CloudDriveBridge.class.getDeclaredField("current");
+        current.setAccessible(true);
+        var bridge = (CloudDriveBridge)current.get(null);
+        String address = bridge.rewriteAddress("proxy://do=file");
+        var recovery = new FutureTask<>(() -> runtime.recoverProxy(address));
+        var probe = new Thread(recovery, "proxy-recovery-fixture");
+        synchronized (bridge) {
+            // Pause at the listener lock. A trim must complete while the probe is still waiting.
+            probe.start();
+            long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (probe.getState() != Thread.State.BLOCKED && !recovery.isDone() && System.nanoTime() < limit) Thread.sleep(10);
+            if (probe.getState() != Thread.State.BLOCKED) throw new AssertionError("Probe did not find the listener");
+            var trim = new FutureTask<>(runtime::trim);
+            new Thread(trim, "proxy-trim-fixture").start();
+            if (trim.get(3, TimeUnit.SECONDS) != 0) throw new AssertionError("Trim closed a recovering listener");
+        }
+        if (!address.equals(recovery.get(5, TimeUnit.SECONDS))) throw new AssertionError("Proxy recovery failed");
+        if (runtime.trim() != 1) throw new AssertionError("Recovery did not release its spider");
     }
 
     private static void checkIdleProxies() throws Exception {

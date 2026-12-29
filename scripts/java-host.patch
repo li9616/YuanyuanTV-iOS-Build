@@ -134,13 +134,41 @@
      }
 
      /**
-@@ -92,7 +104,15 @@
+@@ -50,6 +62,10 @@
+      */
+     public String request(JSONObject input) throws Exception {
+         String id = input.getString("session");
++        var params = input.getJSONObject("params");
++        boolean warm = params.optBoolean("_warm");
++        // Do not overwrite another request's progress file for an already initialized source.
++        if (warm) synchronized (this) { if (sources.containsKey(id)) return "{}"; }
+         Path cache = Path.of(input.getString("cache"));
+         Files.createDirectories(cache);
+         PreparationProgress.begin(cache);
+@@ -60,7 +76,7 @@
+                 var cancelled = OpeningGate.cancelled(input);
+                 // The viewer's own requests init their spider before waiting searches; an abandoned
+                 // request stops waiting instead of creating a spider nobody wants.
+-                opening.enter(OpeningGate.search(input), cancelled);
++                opening.enter(warm || OpeningGate.search(input), cancelled);
+                 try {
+                     synchronized (this) { source = claim(id); }
+                     if (source == null) {
+@@ -77,6 +93,8 @@
+                 } finally { opening.leave(); }
+             }
+             try {
++                // Init is complete. A duplicate warm-up must not queue behind a running search or playback.
++                if (warm) return "{}";
+                 // A spider keeps per-source state (e.g. the detail loaded before playback).
+                 // Waiting searches must be cancellable too, even when this spider is already open.
+                 // Detail/playback goes ahead of searches queued against the same source.
+@@ -92,7 +110,14 @@
                  }
                  try {
                      source.bridge().activate();
 -                    try { return source.session().request(input.getJSONObject("params")); }
 +                    try {
-+                        var params = input.getJSONObject("params");
 +                        String result = source.session().request(params);
 +                        if (params.has("ids")) {
 +                            synchronized (this) { lastDetail = id; }
@@ -151,10 +179,16 @@
                      catch (HttpDiagnostics.SignedIn signedIn) {
                          // The plugin's own sign-in completed; a fresh spider reads the saved account.
                          if (attempt > 1) throw signedIn;
-@@ -112,6 +132,21 @@
-                 synchronized (this) { busy.computeIfPresent(id, (key, count) -> count > 1 ? count - 1 : null); }
-             }
-         }
+@@ -109,9 +134,24 @@
+                     }
+                 }
+             } finally {
+-                synchronized (this) { busy.computeIfPresent(id, (key, count) -> count > 1 ? count - 1 : null); }
+-            }
+-        }
++                unclaim(id);
++            }
++        }
 +    }
 +
 +    // Convert the drive proxy once while the viewer picks an episode. Never initialize or invoke it here.
@@ -173,7 +207,18 @@
      }
 
      /** Guarded by this. */
-@@ -132,7 +167,12 @@
+@@ -119,6 +159,10 @@
+         Source source = sources.get(id);
+         if (source != null) busy.merge(id, 1, Integer::sum);
+         return source;
++    }
++
++    private synchronized void unclaim(String id) {
++        busy.computeIfPresent(id, (key, count) -> count > 1 ? count - 1 : null);
+     }
+
+     private Source openSource(JSONObject input, Path cache) throws Exception {
+@@ -132,7 +176,12 @@
              }
              input.put("ext", bridge.extension(input.optString("ext"), accounts));
              long start = System.nanoTime();
@@ -187,7 +232,7 @@
              System.err.printf("PLUGIN_SOURCE_READY %s %.3fs %s%n", input.optString("key"), (System.nanoTime() - start) / 1e9, HeapBudget.describe());
              return new Source(session, bridge, cache, new OpeningGate(true));
          } catch (Throwable failure) {
-@@ -144,10 +184,10 @@
+@@ -144,10 +193,10 @@
      /** Guarded by this. */
      private void evict() {
          var iterator = sources.entrySet().iterator();
@@ -200,27 +245,56 @@
              iterator.remove();
              try { oldest.session().closeSource(); } catch (Exception error) { error.printStackTrace(System.err); }
          }
-@@ -157,14 +197,14 @@
+@@ -156,23 +205,33 @@
+     /** Closes every idle spider (the heap ran short or the OS asked for memory); returns how many. */
      public synchronized int trim() { return release(true); }
 
-     /** The drive file's CDN request; the probe runs outside this lock, it can take seconds. */
+-    /** The drive file's CDN request; the probe runs outside this lock, it can take seconds. */
 -    public String directMedia(String address) throws Exception {
 +    public String directMedia(String address, boolean opening) throws Exception {
++        return withProxy(address, bridge -> bridge.directMedia(address, opening));
++    }
++
++    public String recoverProxy(String address) throws Exception {
++        return withProxy(address, bridge -> bridge.recoverProxy(address));
++    }
++
++    private interface ProxyCall { String run(CloudDriveBridge bridge) throws Exception; }
++
++    /** Pin the owner against trim, but let other spiders run during listener recovery and CDN lookup. */
++    private String withProxy(String address, ProxyCall call) throws Exception {
          CloudDriveBridge owner = null;
++        String id = null;
          synchronized (this) {
-             for (Source source : sources.values()) {
+-            for (Source source : sources.values()) {
 -                if (source.bridge().recoverProxy(address) != null) { owner = source.bridge(); break; }
 -            }
 -        }
 -        return owner == null ? null : owner.directMedia(address);
-+                if (source.bridge().ownedURI(address) != null) { owner = source.bridge(); break; }
+-    }
+-
+-    public synchronized String recoverProxy(String address) throws Exception {
+-        for (Source source : sources.values()) {
+-            String recovered = source.bridge().recoverProxy(address);
+-            if (recovered != null) return recovered;
+-        }
+-        return null;
++            for (var entry : sources.entrySet()) {
++                var bridge = entry.getValue().bridge();
++                if (bridge.ownedURI(address) == null) continue;
++                owner = bridge;
++                id = entry.getKey();
++                busy.merge(id, 1, Integer::sum);
++                break;
 +            }
 +        }
-+        return owner == null ? null : owner.directMedia(address, opening);
++        if (owner == null) return null;
++        try { return call.run(owner); }
++        finally { unclaim(id); }
      }
 
-     public synchronized String recoverProxy(String address) throws Exception {
-@@ -223,7 +263,11 @@
+     /**
+@@ -223,7 +282,11 @@
          try { android.os.Looper.shutdown(); } catch (Exception error) { failure = error; }
          try { AndroidNativeRuntime.close(); } catch (Exception error) { failure = error; }
          try { CloudDriveBridge.closeStandardPort(); } catch (Exception error) { failure = error; }
@@ -265,22 +339,81 @@
              if ("trim".equals(input.optString("command"))) { ConvertAhead.release(); return new JSONObject().put("result", trim("memory pressure", true)).toString(); }
              if ("cancel".equals(input.optString("command"))) return cancel(input.optString("request"));
              // Background work: it yields to every plugin request (see ConvertAhead).
-@@ -173,13 +170,13 @@
+@@ -160,29 +157,36 @@
      }
 
-     /** {@code {"command":"directMedia","url":…}}: the CDN request behind a cloud-drive proxy address. */
--    private static String directMedia(String address) throws Exception {
+     private static String recoverProxy(String address) throws Exception {
++        String recovered = withProxy(host -> (String)host.getClass().getMethod("recoverProxy", String.class).invoke(host, address));
++        return new JSONObject().put("result", recovered == null ? address : recovered).toString();
++    }
++
++    /** {@code {"command":"directMedia","url":…}}: the CDN request behind a cloud-drive proxy address. */
 +    private static String directMedia(String address, boolean opening) throws Exception {
++        String media = withProxy(host -> (String)host.getClass().getMethod("directMedia", String.class, boolean.class)
++            .invoke(host, address, opening));
++        return new JSONObject().put("result", media == null ? JSONObject.NULL : new JSONObject(media)).toString();
++    }
++
++    private interface ProxyCall { String run(Object host) throws Exception; }
++
++    /** Never hold the runtime list lock across a network probe. A claimed runtime cannot be evicted. */
++    private static String withProxy(ProxyCall call) throws Exception {
          gate.readLock().lock();
          try {
-             java.util.List<Object> hosts;
-             synchronized (InProcessHost.class) { hosts = runtimes.values().stream().map(Runtime::host).toList(); }
-             for (Object host : hosts) {
+-            synchronized (InProcessHost.class) {
+-                for (Runtime runtime : runtimes.values()) {
+-                    String recovered = (String)runtime.host().getClass().getMethod("recoverProxy", String.class).invoke(runtime.host(), address);
+-                    if (recovered != null) return new JSONObject().put("result", recovered).toString();
++            java.util.List<Runtime> candidates;
++            synchronized (InProcessHost.class) { candidates = java.util.List.copyOf(runtimes.values()); }
++            for (Runtime runtime : candidates) {
++                synchronized (InProcessHost.class) {
++                    if (!runtimes.containsValue(runtime)) continue;
++                    busy.merge(runtime, 1, Integer::sum);
+                 }
+-            }
+-            return new JSONObject().put("result", address).toString();
+-        } finally { gate.readLock().unlock(); }
+-    }
+-
+-    /** {@code {"command":"directMedia","url":…}}: the CDN request behind a cloud-drive proxy address. */
+-    private static String directMedia(String address) throws Exception {
+-        gate.readLock().lock();
+-        try {
+-            java.util.List<Object> hosts;
+-            synchronized (InProcessHost.class) { hosts = runtimes.values().stream().map(Runtime::host).toList(); }
+-            for (Object host : hosts) {
 -                Object media = host.getClass().getMethod("directMedia", String.class).invoke(host, address);
-+                Object media = host.getClass().getMethod("directMedia", String.class, boolean.class).invoke(host, address, opening);
-                 if (media != null) return new JSONObject().put("result", new JSONObject((String) media)).toString();
-             }
-             return new JSONObject().put("result", JSONObject.NULL).toString();
+-                if (media != null) return new JSONObject().put("result", new JSONObject((String) media)).toString();
+-            }
+-            return new JSONObject().put("result", JSONObject.NULL).toString();
++                try {
++                    String answer = call.run(runtime.host());
++                    if (answer != null) return answer;
++                } finally { release(runtime); }
++            }
++            return null;
+         } finally { gate.readLock().unlock(); }
+     }
+
+@@ -223,6 +227,8 @@
+                     try {
+                         if (runtime.shared()) {
+                             result = runtime.host().getClass().getMethod("request", JSONObject.class).invoke(runtime.host(), input);
++                        } else if (input.getJSONObject("params").optBoolean("_warm")) {
++                            result = "{}";
+                         } else {
+                             // A single-source session is one spider; it takes one request at a time.
+                             runtime.requests().enter(OpeningGate.search(input), OpeningGate.cancelled(input));
+@@ -297,7 +303,7 @@
+         // Start-up (DEX indexing, Init, native guards) can take minutes on first use. Only other
+         // openers wait for it; searches on open runtimes keep starting and returning. The viewer's
+         // own requests open before waiting searches, and an abandoned request stops waiting.
+-        opening.enter(OpeningGate.search(input), OpeningGate.cancelled(input));
++        opening.enter(input.getJSONObject("params").optBoolean("_warm") || OpeningGate.search(input), OpeningGate.cancelled(input));
+         try {
+             synchronized (InProcessHost.class) {
+                 Runtime runtime = claim(id);
 --- a/PluginSession.java
 +++ b/PluginSession.java
 @@ -6,12 +6,16 @@

@@ -1,0 +1,130 @@
+--- a/EmbeddedPythonHost.swift
++++ b/EmbeddedPythonHost.swift
+@@ -41,7 +41,12 @@
+         guard Self.available, let resources = Bundle.main.resourcePath else {
+             throw TVError.unsupported(L10n.text("This source requires a Python runtime, which is not available on this platform."))
+         }
+-        let data = try await PluginDownloads.shared.data(at: scriptURL, http: http)
++        let data: Data
++        if let package = http.pluginPackage {
++            data = try await package(scriptURL, nil)
++        } else {
++            data = try await PluginDownloads.shared.data(at: scriptURL, http: http)
++        }
+         try PluginDownloads.refuseWebPageScript(data)
+         // A private script's source goes to the host in the request, never to a file (PrivateScript).
+         let opened = PrivateScript.header(of: data) == nil ? nil : try PrivateScript.open(String(decoding: data, as: UTF8.self))
+--- a/EmbeddedNodeHost.swift
++++ b/EmbeddedNodeHost.swift
+@@ -38,7 +38,12 @@
+         guard Self.available else {
+             throw TVError.unsupported(L10n.text("This device can't run CatPawOpen sources."))
+         }
+-        let data = try await PluginDownloads.shared.data(at: bundleURL, http: http)
++        let data: Data
++        if let package = http.pluginPackage {
++            data = try await package(bundleURL, nil)
++        } else {
++            data = try await PluginDownloads.shared.data(at: bundleURL, http: http)
++        }
+         try Task.checkCancellation()
+         // Each address runs its own copy and settings: Node keeps a started bundle for the app's lifetime.
+         let key = PluginChecksum.sha256(Data((bundleURL.absoluteString + "\n" + origin.absoluteString).utf8))
+@@ -53,8 +58,6 @@
+             "operationId": .string(operationID),
+             "bundle": .string(bundle.path), "api": .string(bundleURL.absoluteString),
+             "profile": .string(root.appendingPathComponent("Profiles/" + key).path),
+-            // Saved Quark/UC/Baidu sign-ins, which bundles with a config center take as their own.
+-            "cloudAccounts": .string(CloudDriveAccounts.pluginFileURL.path),
+             "proxy": Self.systemProxy(), "params": .object(params.mapValues(JSONValue.string)),
+             // The drive sign-ins this source's subscription may read through `ENV` (worker.mjs).
+             "drives": DriveAccess.call?.payload ?? .object([:]),
+--- a/CatPawOpen.swift
++++ b/CatPawOpen.swift
+@@ -149,5 +149,5 @@
+     /// The bundle's video sources, each a type 3 source on the bundle with its `/spider/…` path in `catPawOpen`.
+-    static func subscription(bundle: URL, origin: URL, http: HTTPClient) async throws -> Subscription {
++    public static func subscription(bundle: URL, origin: URL, http: HTTPClient) async throws -> Subscription {
+         #if os(macOS) || os(iOS) || os(tvOS)
+         let host = Site(key: "catpaw_config", name: "CatPawOpen", type: 3, api: bundle.absoluteString, raw: ["catPawOpen": .string("")])
+         #if os(macOS)
+--- a/MediaRelay.swift
++++ b/MediaRelay.swift
+@@ -144,7 +144,10 @@
+     private var ordered: [URL] = []
+     private var closed = false
+ 
+-    init(origin: URL, headers: [String: String], trusting: Bool) {
++    private let authorizedEntry: URL?
++
++    init(origin: URL, headers: [String: String], trusting: Bool, entryOnly: Bool = false) {
++        authorizedEntry = entryOnly ? origin : nil
+         self.headers = headers; self.trusting = trusting; host = origin.host()?.lowercased()
+     }
+ 
+@@ -198,8 +201,12 @@
+     }
+ 
+     private func request(_ url: URL, range: String? = nil, timeout: TimeInterval = 30) -> URLRequest {
+-        var request = URLRequest(url: HostRedirects.shared.rewrite(url), timeoutInterval: timeout)
+-        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
++        // A gateway token belongs solely to its paired endpoint. Playlist entries, DNS rules
++        // from subscriptions and third-party media servers never inherit the credential.
++        var request = URLRequest(url: authorizedEntry == nil ? HostRedirects.shared.rewrite(url) : url, timeoutInterval: timeout)
++        if authorizedEntry == nil || authorizedEntry == url {
++            headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
++        }
+         if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+         return request
+@@ -494,6 +501,14 @@
+     private var waiter: CheckedContinuation<Void, Never>?
+     private(set) var response: HTTPURLResponse?
+     private let trusts: @Sendable (String) -> Bool
++
++    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
++                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
++        // Android handles the proxy's redirects internally. Never forward its pairing token.
++        let original = task.originalRequest
++        let paired = original?.url?.path == "/marco-gateway/v1/proxy" && original?.value(forHTTPHeaderField: "Authorization") != nil
++        completionHandler(paired ? nil : request)
++    }
+ 
+     private init(trusts: @escaping @Sendable (String) -> Bool) { self.trusts = trusts }
+ 
+--- a/PlaybackRescue.swift
++++ b/PlaybackRescue.swift
+@@ -126,6 +126,33 @@
+             // What the cancelled try still opened is closed again.
+             while let late = try? await group.next() { if let late { stop(late.url) } }
+             throw TVError.unsupported("no answer within \(budget)")
++        }
++    }
++
++    /// The player only sees the loopback address. stop(_:) releases the paired session.
++    public static func gateway(_ url: URL, authorization: String) async throws -> URL {
++        guard url.path == "/marco-gateway/v1/proxy" else { throw URLError(.badURL) }
++        let session = RelaySession(origin: url, headers: ["Authorization": authorization], trusting: false, entryOnly: true)
++        do {
++            let (head, response) = try await session.probe(url)
++            try Task.checkCancellation()
++            let kind = sniff(head, contentType: response.mimeType)
++            let name: String
++            switch kind {
++            case .playlist: name = "m3u8"
++            case .transportStream: name = "ts"
++            case .flv: name = "flv"
++            case .container: name = "bin"
++            case .file: name = fileExtension(head, original: url.pathExtension)
++            case .dashManifest, .page: throw TVError.unsupported("gateway did not return a supported stream")
++            }
++            let local = try await MediaRelay.shared.add(session, entry: url, kind: kind == .playlist ? .playlist : .media, fileExtension: name)
++            try Task.checkCancellation()
++            return remember(Rescued(url: local, rung: "gateway"), Entry(session: session.id)).url
++        } catch {
++            MediaRelay.shared.remove(session.id)
++            session.close()
++            throw error
+         }
+     }
+ 

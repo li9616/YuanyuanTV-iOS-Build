@@ -25,7 +25,11 @@
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>用来读取你添加的局域网订阅，并播放家庭服务器上的视频。</string>
+    <string>用于访问你添加的局域网订阅、家庭视频服务器和手动配置的 Android 蜘蛛网关。</string>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>将你选择保存的网盘登录二维码添加到相册，方便在同一台设备上扫码。</string>
     <key>NSAppTransportSecurity</key>

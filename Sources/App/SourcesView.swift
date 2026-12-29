@@ -16,6 +16,13 @@ struct SourcesView: View {
     @State private var pendingRemoval: Feed?
     @State private var pendingRestore: Feed?
     @State private var pendingPreset: FeedPreset?
+    private struct ScriptRequest {
+        let script: ScriptImport
+        let address: URL
+        let title: String
+        let existing: Feed?
+    }
+    @State private var pendingScript: ScriptRequest?
     @State private var trust: (feed: Feed, choice: Origin?)?
     @State private var task: Task<Void, Never>?
     @State private var activity = ""
@@ -99,7 +106,21 @@ struct SourcesView: View {
                 Button("暂不启用", role: .cancel) {}
             } message: { request in
                 let host = request.feed.catalog.plugins?.origin.host ?? "本地文件"
-                Text("此订阅来自 \(host)。第三方插件会在本机运行，JAR 插件可以使用已登录的网盘账号，播放分享时可能转存文件。只对信任的来源启用。更新订阅后需重新确认。")
+                Text("此订阅来自 \(host)。第三方插件会在本机运行，可能访问应用数据和已登录的网盘账号，播放分享时可能转存文件。只对信任的来源启用。更新订阅后需重新确认。")
+            }
+            .alert(
+                "信任并启用「\(pendingScript?.title ?? "")」？",
+                isPresented: Binding(get: { pendingScript != nil }, set: { if !$0 { pendingScript = nil } }),
+                presenting: pendingScript
+            ) { request in
+                Button("信任并启用") { install(existing: request.existing, approved: request) }
+                Button("取消", role: .cancel) {}
+            } message: { request in
+                let host = request.script.site.api.host ?? ""
+                let action =
+                    request.script.site.plugin == .catPawOpen
+                    ? "读取站点列表时就会运行猫源脚本。" : "启用后可在本机运行脚本。"
+                Text("\(action)来自 \(host) 的第三方代码可能访问应用数据和已登录的网盘账号。仅在信任该来源时继续。")
             }
             .fileImporter(isPresented: $showFiles, allowedContentTypes: [.data]) { result in
                 switch result {
@@ -177,9 +198,11 @@ struct SourcesView: View {
             importStatus
         } footer: {
             if adding || !hasFeeds {
-                Text("支持 TVBox、JSON、XML、M3U 和分组 TXT。已有地址直接切换，获取新内容请用「更新订阅」。")
-                    .contentShape(Rectangle())
-                    .onTapGesture { field = nil }
+                Text(
+                    "支持 TVBox、JSON、XML、M3U 和分组 TXT，也可粘贴 Python、JavaScript 或猫源的 index.js、index.js.md5 地址。已有地址直接切换，获取新内容请用「更新订阅」。"
+                )
+                .contentShape(Rectangle())
+                .onTapGesture { field = nil }
             }
         }
     }
@@ -359,13 +382,31 @@ struct SourcesView: View {
         } label: {
             HStack {
                 if isLive { Image(systemName: "play.tv") }
-                Text(station.name).foregroundStyle(.primary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(station.name).foregroundStyle(.primary)
+                    if !locked, let status = searchStatus(station) {
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Spacer()
+                if let label = station.runtimeLabel {
+                    Text(label).font(.caption).foregroundStyle(.secondary)
+                }
                 if locked { Image(systemName: "lock").accessibilityLabel("插件未启用") }
                 if selected { Image(systemName: "checkmark") }
             }
         }
         .accessibilityIdentifier(station.name)
+    }
+
+    private func searchStatus(_ station: Station) -> String? {
+        switch SearchHealth.shared.lastSearch(at: station) {
+        case .results: return "上次搜索有结果"
+        case .empty: return "上次未搜到影片"
+        case .failed: return "上次搜索失败，可重试"
+        case .incompatible: return "上次搜索时插件与本机不兼容"
+        case nil: return nil
+        }
     }
 
     private func open(_ target: Pane) {
@@ -395,11 +436,13 @@ struct SourcesView: View {
     }
 
     @MainActor
-    private func install(existing: Feed? = nil, file: URL? = nil, preset: FeedPreset? = nil) {
+    private func install(
+        existing: Feed? = nil, file: URL? = nil, preset: FeedPreset? = nil, approved: ScriptRequest? = nil
+    ) {
         field = nil
         guard task == nil else { return }
         let customName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remote = existing?.url ?? preset?.url ?? Catalog.webURL(address)
+        let remote = approved?.address ?? existing?.url ?? preset?.url ?? Catalog.webURL(address)
         message = nil
         if existing == nil, file == nil, let remote, let saved = store.library.feed(at: remote) {
             kind = saved.availableKind(kind)
@@ -420,31 +463,51 @@ struct SourcesView: View {
             do {
                 let catalog: Subscription
                 let fallback: String
-                if let file {
+                if let approved {
+                    guard store.library.feed(at: approved.address)?.revision == existing?.revision else {
+                        throw PluginVersionError.stale
+                    }
+                    activity = approved.script.site.plugin == .catPawOpen ? "读取猫源站点…" : "保存已确认的脚本…"
+                    let result = try await store.client.prepare(approved.script, replacing: existing)
+                    catalog = result.0
+                    prepared = result.1
+                    fallback = approved.title
+                } else if let file {
                     catalog = try await Self.readFeed(file)
                     fallback = file.deletingPathExtension().lastPathComponent
                 } else if let remote {
-                    catalog = try await store.client.subscription(at: remote)
                     fallback = remote.host ?? "我的订阅"
+                    switch try await store.client.readSubscription(at: remote) {
+                    case .catalog(let result):
+                        catalog = result
+                    case .script(let script):
+                        try Task.checkCancellation()
+                        let title = existing?.name ?? preset?.name ?? (customName.isEmpty ? fallback : customName)
+                        pendingScript = ScriptRequest(script: script, address: remote, title: title, existing: existing)
+                        return
+                    }
                 } else {
                     throw MediaError("请填写完整的 HTTP 或 HTTPS 订阅地址。")
                 }
                 try Task.checkCancellation()
-                let title = existing?.name ?? preset?.name ?? (customName.isEmpty ? fallback : customName)
-                if let existing {
+                let title =
+                    approved?.title ?? existing?.name ?? preset?.name ?? (customName.isEmpty ? fallback : customName)
+                if let existing, approved == nil {
                     activity = "检查新版插件并保留可用版本…"
                     prepared = try await store.client.prepare(catalog, replacing: existing)
                     try Task.checkCancellation()
                 }
                 var installed: Feed?
                 try store.change {
-                    installed = try $0.install(
+                    let feed = try $0.install(
                         catalog, name: title, url: file == nil ? remote : nil, replacing: existing?.id, for: kind,
                         prepared: prepared)
+                    if approved != nil { $0.allowPlugins(true, for: feed.id) }
+                    installed = feed
                 }
                 if let feed = installed {
                     kind = feed.availableKind(kind)
-                    offerTrust(feed)
+                    if approved == nil { offerTrust(feed) }
                     let selected = kind == .vod ? store.library.homeStation : store.library.liveStation
                     destination = selected?.id.feedID == feed.id ? (kind == .live ? .live : .home) : nil
                 }
@@ -496,6 +559,11 @@ struct OpenVideoView: View {
     var body: some View {
         Form {
             Section {
+                NavigationLink {
+                    DriveBrowser()
+                } label: {
+                    Label("浏览已登录的网盘", systemImage: "externaldrive.connected.to.line.below")
+                }
                 Button {
                     showFiles = true
                 } label: {

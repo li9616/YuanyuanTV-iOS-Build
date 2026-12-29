@@ -5,6 +5,8 @@ import SwiftUI
 
 struct PlayerSurface: UIViewRepresentable {
     let player: AVPlayer
+    let framing: PlayerFraming
+    let pictureInPicture: PictureInPicture
     let displayChanged: (Bool) -> Void
 
     final class Surface: UIView {
@@ -15,9 +17,13 @@ struct PlayerSurface: UIViewRepresentable {
 
     func makeUIView(context: Context) -> Surface {
         let view = Surface()
-        view.video.videoGravity = .resizeAspect
+        view.video.videoGravity = framing.gravity
         view.isUserInteractionEnabled = false
         view.video.player = player
+        Task { @MainActor [weak view] in
+            guard let view, view.video.player === player else { return }
+            pictureInPicture.attach(view.video)
+        }
         view.readiness = view.video.publisher(for: \.isReadyForDisplay)
             .combineLatest(view.video.publisher(for: \.player))
             .receive(on: DispatchQueue.main)
@@ -28,7 +34,9 @@ struct PlayerSurface: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: Surface, context: Context) {}
+    func updateUIView(_ view: Surface, context: Context) {
+        if view.video.videoGravity != framing.gravity { view.video.videoGravity = framing.gravity }
+    }
 
     static func dismantleUIView(_ view: Surface, coordinator: ()) {
         view.readiness = nil
@@ -52,7 +60,7 @@ struct PlayerRoutePicker: UIViewRepresentable {
 struct PlayerControls<Header: View, Next: View, Tools: View>: View {
     let position: () -> Double
     let buffered: () -> Double
-    let holdSpeed: (Bool) -> Void
+    let holdSpeed: (Float?, Bool) -> Void
     let volume: Double
     let setVolume: (Double) -> Void
     let timeline: PlaybackTimeline?
@@ -75,9 +83,9 @@ struct PlayerControls<Header: View, Next: View, Tools: View>: View {
     @State private var level: PlaybackLevel?
     @State private var amount = 0.0
     @State private var brightnessBeforePlayback: CGFloat?
-    @State private var boosting = false
+    @State private var boost: HoldSpeed?
     @GestureState private var dragging = false
-    @GestureState private var holding = false
+    @GestureState private var holding: HoldSpeed?
 
     private var current: Double {
         let seconds = target ?? position()
@@ -87,7 +95,7 @@ struct PlayerControls<Header: View, Next: View, Tools: View>: View {
     private var preview: Double? { barTarget ?? drag?.target }
 
     private var countdown: Int? {
-        visible && !paused && !dragging && !boosting && !voiceOver && target == nil && scenePhase == .active
+        visible && !paused && !dragging && boost == nil && !voiceOver && target == nil && scenePhase == .active
             ? interaction : nil
     }
 
@@ -105,18 +113,18 @@ struct PlayerControls<Header: View, Next: View, Tools: View>: View {
                 if visible {
                     header
                         .background(
-                            LinearGradient(colors: [.black.opacity(0.74), .clear], startPoint: .top, endPoint: .bottom)
+                            LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom)
                                 .allowsHitTesting(false)
                         )
                         .frame(maxHeight: .infinity, alignment: .top)
                     transport
                         .background(
-                            LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom)
+                            LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom)
                                 .allowsHitTesting(false)
                         )
                         .frame(maxHeight: .infinity, alignment: .bottom)
                 }
-                if boosting || level != nil || (preview != nil && timeline != nil) {
+                if boost != nil || level != nil || (preview != nil && timeline != nil) {
                     feedback
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .padding(.horizontal, 16).padding(.vertical, 10)
@@ -129,13 +137,15 @@ struct PlayerControls<Header: View, Next: View, Tools: View>: View {
         .buttonStyle(.plain)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: visible)
         .onChange(of: dragging) { if !dragging { clearDrag() } }
-        .onChange(of: holding) { setBoost(holding && !paused && timeline != nil && scenePhase == .active) }
+        .onChange(of: holding) {
+            setBoost(!paused && timeline != nil && scenePhase == .active && !voiceOver ? holding : nil)
+        }
         .onChange(of: wide) {
             resetGesture()
             reveal()
         }
         .onChange(of: paused) {
-            if paused { setBoost(false) }
+            if paused { setBoost(nil) }
             reveal()
         }
         .onChange(of: voiceOver) { if voiceOver { reveal() } }
@@ -159,8 +169,12 @@ struct PlayerControls<Header: View, Next: View, Tools: View>: View {
     }
 
     @ViewBuilder private var feedback: some View {
-        if boosting {
-            Label("2× 播放中", systemImage: "forward.fill").foregroundStyle(Color.accentColor)
+        if let boost {
+            VStack(spacing: 4) {
+                Label(String(format: "%g×", boost.rate), systemImage: boost.locked ? "lock.fill" : "forward.fill")
+                    .foregroundStyle(Color.accentColor)
+                Text(boost.locked ? "松手锁定倍速" : "左右调速 · 上滑锁定").font(.caption)
+            }
         } else if let level {
             let icon =
                 switch level {
@@ -195,15 +209,15 @@ struct PlayerControls<Header: View, Next: View, Tools: View>: View {
         level = nil
     }
 
-    private func setBoost(_ value: Bool) {
-        guard value != boosting else { return }
-        boosting = value
-        holdSpeed(value)
+    private func setBoost(_ value: HoldSpeed?) {
+        guard value != boost else { return }
+        boost = value
+        holdSpeed(value?.rate, false)
     }
 
     private func resetGesture() {
         clearDrag()
-        setBoost(false)
+        setBoost(nil)
     }
 
     private func taps(width: CGFloat) -> some Gesture {
@@ -229,7 +243,23 @@ struct PlayerControls<Header: View, Next: View, Tools: View>: View {
         LongPressGesture(minimumDuration: 0.42, maximumDistance: 10)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .updating($holding) { value, active, _ in
-                if case .second(true, _) = value { active = true }
+                if case .second(true, let drag) = value {
+                    active = HoldSpeed(
+                        horizontal: Double(drag?.translation.width ?? 0),
+                        vertical: Double(drag?.translation.height ?? 0))
+                }
+            }
+            .onEnded { value in
+                guard case .second(true, let drag?) = value, boost != nil, !paused, !voiceOver,
+                    scenePhase == .active
+                else { return }
+                let final = HoldSpeed(
+                    horizontal: Double(drag.translation.width), vertical: Double(drag.translation.height))
+                if final.locked {
+                    boost = nil
+                    holdSpeed(final.rate, true)
+                    reveal()
+                }
             }
     }
 
@@ -237,7 +267,7 @@ struct PlayerControls<Header: View, Next: View, Tools: View>: View {
         DragGesture(minimumDistance: 12)
             .updating($dragging) { _, active, _ in active = true }
             .onChanged { value in
-                guard !holding, !boosting, barTarget == nil else { return }
+                guard holding == nil, boost == nil, barTarget == nil else { return }
                 let dx = Double(value.translation.width)
                 let dy = Double(value.translation.height)
                 if drag == nil {

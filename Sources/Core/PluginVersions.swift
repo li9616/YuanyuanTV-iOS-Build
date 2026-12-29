@@ -105,17 +105,17 @@ actor PluginVersions {
             guard directory.starts(with: [80, 75, 1, 2]),
                 directory.range(of: Data(".dex".utf8)) != nil || directory.range(of: Data(".class".utf8)) != nil
             else { throw PluginVersionError.invalid }
-            #if canImport(CryptoKit)
-                if let expected = site.pluginMD5 {
-                    let actual = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                    guard actual == expected else { throw PluginVersionError.invalid }
-                }
-            #endif
-        case .javascript:
+        case .javascript, .python, .catPawOpen:
             guard !start.isEmpty, !start.hasPrefix("<"), !data.contains(0), String(data: data, encoding: .utf8) != nil
             else { throw PluginVersionError.invalid }
         case nil: throw PluginVersionError.invalid
         }
+        #if canImport(CryptoKit)
+            if let expected = site.pluginMD5 {
+                let actual = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard actual == expected else { throw PluginVersionError.invalid }
+            }
+        #endif
     }
 
     func data(
@@ -156,7 +156,7 @@ actor PluginVersions {
         return result.data
     }
 
-    private func checkActive(_ version: UUID, revision: UUID?) throws {
+    func checkActive(_ version: UUID, revision: UUID?) throws {
         try Task.checkCancellation()
         guard !retired.contains(version), !retired.contains(revision ?? version) else { throw PluginVersionError.stale }
     }

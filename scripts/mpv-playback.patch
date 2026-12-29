@@ -1,20 +1,72 @@
 --- a/TVCore/MPVPlayer.swift
 +++ b/TVCore/MPVPlayer.swift
-@@ -12,3 +12,3 @@
+@@ -3,2 +3,46 @@
+ import TVMPV
++
++/// Per-playback settings. File suffixes may tune reads but must never force a demuxer.
++public struct MPVOpening: Sendable {
++    public enum Input: Sendable {
++        case playlist
++        case bytes(String)
++    }
++
++    let options: [(String, String)]
++
++    public init(live: Bool, drive: Bool, input: Input) {
++        // Only compressed packets go in this window. Drive streams also have their own adaptive range cache.
++        let window: (ahead: String, behind: String, seconds: String, restart: String)
++        if live {
++            window = ("16MiB", "2MiB", "5", "0.5")
++        } else if drive {
++            window = ("80MiB", "12MiB", "18", "1.5")
++        } else {
++            window = ("64MiB", "12MiB", "24", "1")
++        }
++        var entries = [
++            ("demuxer-max-bytes", window.ahead), ("demuxer-max-back-bytes", window.behind),
++            ("cache-secs", window.seconds), ("demuxer-readahead-secs", window.seconds),
++            ("cache-pause-initial", "no"), ("cache-pause", "yes"), ("cache-pause-wait", window.restart),
++            // An extra queue of decoded hardware frames can exhaust VideoToolbox's buffer pool.
++            ("vd-queue-enable", "no"),
++        ]
++        switch input {
++        case .playlist:
++            // Only the loopback HLS adapter creates this input, after validating the playlist.
++            entries += [("demuxer", "lavf"), ("demuxer-lavf-format", "hls"),
++                        ("demuxer-lavf-analyzeduration", live ? "1.5" : "3")]
++        case .bytes(let name):
++            switch (name as NSString).pathExtension.lowercased() {
++            case "mp4", "m4v", "mov", "mkv", "webm":
++                // Cached byte sources return partial reads immediately. Fewer Swift callbacks on a warm range.
++                entries.append(("stream-buffer-size", "256KiB"))
++            default:
++                break
++            }
++        }
++        options = entries
++    }
++}
+
+@@ -12,3 +56,3 @@
      public enum Event: Sendable {
 -        case fileLoaded
 +        case fileLoaded, seek
          /// The first frame after a load or a seek is on its way to the screen.
-@@ -32,2 +32,3 @@
+@@ -32,2 +76,3 @@
      public let layer: AVSampleBufferDisplayLayer
 +    public var frameTime: Double { tvmpv_frame_time(Unmanaged.passUnretained(layer).toOpaque()) }
      /// Called on the player's event queue.
-@@ -56,3 +57,3 @@
+@@ -56,3 +101,3 @@
 
 -    deinit { stop() }
 +    deinit { shutDown(keeping: nil) }
 
-@@ -84,2 +85,8 @@
+@@ -60,3 +105,3 @@
+     /// (`avfoundation-composite-osd` right after `vo`, before any `hwdec` option; otherwise tvOS freezes on exit).
+-    public func start(logLevel: String = "info") throws {
++    public func start(logLevel: String = "info", opening: MPVOpening? = nil) throws {
+         guard handle == nil else { return }
+@@ -84,2 +129,8 @@
          #endif
 +        #if DEBUG && targetEnvironment(simulator)
 +        // Decode both tracks without depending on the CI machine's virtual speaker.
@@ -23,7 +75,23 @@
 +        // A queued mute command can lose the race with the first audio buffer.
 +        try set("mute", "yes")
          try set("keep-open", "yes")
-@@ -110,3 +117,6 @@
+@@ -90,4 +141,13 @@
+         try set("cache", "yes")
+-        try set("demuxer-max-bytes", "150MiB")
+-        try set("demuxer-max-back-bytes", "50MiB")
++        if let opening {
++            for (option, value) in opening.options {
++                do { try set(option, value) }
++                catch let error as Failure where error.code == MPV_ERROR_OPTION_NOT_FOUND.rawValue {
++                    Diagnostics.shared.record(.warning, "mpv", "Unsupported playback option: \(option)")
++                }
++            }
++        } else {
++            try set("demuxer-max-bytes", "150MiB")
++            try set("demuxer-max-back-bytes", "50MiB")
++        }
+         try check(mpv_request_log_messages(mpv, logLevel), "request_log_messages")
+@@ -110,3 +170,6 @@
      /// destroyed on the event queue, after any event drain that is still running (it must not overlap one).
 -    public func stop() {
 +    public func stop() { shutDown(keeping: self) }
@@ -31,12 +99,12 @@
 +    // The stream callback holds an unretained player pointer until the core has stopped.
 +    private func shutDown(keeping owner: MPVPlayer?) {
          lock.lock()
-@@ -121,3 +131,3 @@
+@@ -121,3 +184,3 @@
              guard let pointer = UnsafeMutableRawPointer(bitPattern: address) else { return }
 -            mpv_terminate_destroy(OpaquePointer(pointer))
 +            withExtendedLifetime(owner) { mpv_terminate_destroy(OpaquePointer(pointer)) }
              // Closed once mpv, which may still be reading them, is gone.
-@@ -252,2 +262,3 @@
+@@ -252,2 +315,3 @@
              case MPV_EVENT_FILE_LOADED: onEvent?(.fileLoaded)
 +            case MPV_EVENT_SEEK: onEvent?(.seek)
              case MPV_EVENT_PLAYBACK_RESTART: onEvent?(.playbackRestart)

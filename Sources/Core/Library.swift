@@ -44,7 +44,13 @@ struct Feed: Identifiable, Codable, Sendable {
     var pluginVersion: UUID?
     var previous: Backup?
     var frozen: Bool?
+    var gateway: Gateway?
     var version: UUID { pluginVersion ?? id }
+
+    struct Gateway: Codable, Equatable, Sendable {
+        let connection: UUID
+        let keys: Set<String>
+    }
 
     struct Backup: Codable, Sendable {
         let version: UUID
@@ -56,7 +62,8 @@ struct Feed: Identifiable, Codable, Sendable {
     }
 
     struct Update: Sendable {
-        let replacing: UUID
+        // A standalone script is pinned before its first installation, too.
+        let replacing: UUID?
         let version: UUID
         let previous: Backup?
     }
@@ -88,7 +95,8 @@ extension Feed {
         Station(
             id: .site(id, site.key), revision: revision, name: site.name, site: site, channels: [],
             plugins: site.plugin != nil && pluginsAllowed == true ? catalog.plugins : nil,
-            pluginVersion: pluginVersion, frozen: frozen == true)
+            pluginVersion: pluginVersion, frozen: frozen == true,
+            gatewayID: gateway?.keys.contains(site.key) == true ? gateway?.connection : nil)
     }
 
     fileprivate func station(for list: Subscription.Playlist) -> Station {
@@ -129,7 +137,11 @@ struct Station: Identifiable, Sendable {
     var pluginVersion: UUID?
     var frozen = false
     var userAgent: String?
+    var gatewayID: UUID?
     var version: UUID { pluginVersion ?? id.feedID ?? revision }
+    var usesSpiderGateway: Bool {
+        gatewayID != nil && site?.plugin == .jar && site?.push != true && plugins != nil && !frozen
+    }
 
     var canSearch: Bool {
         site?.searchable != false && site?.indexOnly != true && (site?.plugin == nil || plugins != nil)
@@ -190,13 +202,11 @@ struct Played: Codable, Identifiable, Sendable {
     }
 
     func index(in line: Line) -> Int? {
-        line.episodes.firstIndex { $0.name == episode }
+        line.match(episode)
     }
 
     func resume(in line: Line, at index: Int) -> Double {
-        guard !finished, line.episodes.indices.contains(index),
-            line.episodes[index].name == episode
-        else { return 0 }
+        guard !finished, self.index(in: line) == index else { return 0 }
         return seconds
     }
 }
@@ -316,7 +326,7 @@ struct Library: Codable, Sendable {
     @MainActor var warmUpCandidates: [Station] {
         guard let feed = homeFeed else { return [] }
         let jars = feed.stations(for: .vod).filter {
-            $0.plugins != nil && $0.site?.plugin == .jar
+            $0.plugins != nil && $0.site?.plugin == .jar && !$0.usesSpiderGateway
                 && ($0.id == selection || ($0.canSearch && $0.site?.push != true))
         }
         let recent = history.prefix(8).map(\.listing.origin)
@@ -353,12 +363,37 @@ struct Library: Codable, Sendable {
             feeds[index].previous = nil
             feeds[index].pluginVersion = UUID()
             feeds[index].frozen = nil
+            feeds[index].gateway = nil
         } else if feeds[index].pluginVersion == nil {
             // Only a feed already trusted before this release may import a legacy cached package.
             feeds[index].pluginVersion = UUID()
         }
         feeds[index].pluginsAllowed = enabled
         feeds[index].revision = UUID()
+    }
+
+    // A station selection belongs to this exact feed version. A new subscription, an update,
+    // restored copies and revoked feeds always start without a gateway.
+    mutating func setSpiderGateway(_ connection: UUID?, for selected: Set<Origin>) {
+        for index in feeds.indices {
+            let feed = feeds[index]
+            let keys = Set(
+                feed.catalog.sites.compactMap { site -> String? in
+                    guard site.plugin == .jar, site.push != true, selected.contains(.site(feed.id, site.key)) else {
+                        return nil
+                    }
+                    return site.key
+                })
+            var binding: Feed.Gateway?
+            if let connection, feed.pluginsAllowed == true, feed.catalog.plugins != nil,
+                feed.frozen != true, !keys.isEmpty
+            {
+                binding = Feed.Gateway(connection: connection, keys: keys)
+            }
+            guard binding != feed.gateway else { continue }
+            feeds[index].gateway = binding
+            feeds[index].revision = UUID()
+        }
     }
 
     var pluginVersions: Set<UUID> {
@@ -491,10 +526,15 @@ struct Library: Codable, Sendable {
             let refresh = preset && !saved.sites.contains(where: { $0.publicCharts == true })
             guard refresh || library.feeds[index].pluginVersion == nil,
                 let current = try? Catalog.subscription(plugins.data, base: plugins.origin),
-                current.sites.map(\.key) == saved.sites.map(\.key), current.sites != saved.sites
+                current.sites.map(\.key) == saved.sites.map(\.key), current.sites != saved.sites,
+                !zip(current.sites, saved.sites).contains(where: { updated, original in
+                    (updated.plugin == .python || updated.plugin == .catPawOpen)
+                        && (original.plugin != updated.plugin || original.api != updated.api)
+                })
             else { continue }
             if refresh {
                 library.feeds[index].catalog.sites = current.sites
+                library.feeds[index].gateway = nil
                 library.feeds[index].revision = UUID()
             } else {
                 for i in saved.sites.indices where saved.sites[i].api == current.sites[i].api {

@@ -1,0 +1,30 @@
+--- a/main.mjs
++++ b/main.mjs
+@@ -185,24 +185,14 @@
+         await new Promise(resolve => setTimeout(resolve, 250));
+     }
+ }
+-async function start({ bundle, api, profile }, slot) {
++async function start({ bundle, profile }, slot) {
+     if (!wanted(slot)) throw new Error('The source operation was cancelled');
+     fs.mkdirSync(profile, { recursive: true });
+-    // The bundle's settings sit beside it (index.js -> index.config.js); without them it starts with none.
+-    let configFile;
+-    try {
+-        const response = await request(api.replace(/\.js(?=$|[?#])/, '.config.js'), { timeout: 20_000 });
+-        const text = response.status === 200 ? response.text : '';
+-        if (text) {
+-            configFile = bundle.replace(/\.js$/, '.config.js');
+-            fs.writeFileSync(configFile, text);
+-        }
+-    } catch (error) { log('CATPAW_CONFIG', error.message); }
+-    if (!wanted(slot)) throw new Error('The source operation was cancelled');
++    // Only the bundle approved and pinned by the app may be passed to require().
+     await makeRoom(slot);
+     if (!wanted(slot)) throw new Error('The source operation was cancelled');
+     const worker = new Worker(new URL('./worker.mjs', import.meta.url), {
+-        workerData: { bundle, configFile, messagesPort: messages.address()?.port || 0, proxy },
++        workerData: { bundle, messagesPort: messages.address()?.port || 0, proxy },
+         // Where the bundle keeps its settings database. Each worker has its own copy of the environment.
+         env: { ...process.env, NODE_PATH: profile },
+         resourceLimits: { maxOldGenerationSizeMb: heapLimit },

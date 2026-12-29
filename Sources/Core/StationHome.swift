@@ -32,7 +32,7 @@ extension Category {
 
 extension Station {
     var prefersPublicCharts: Bool {
-        site?.publicCharts == true && plugins != nil && !FeedPreset.fan.matches(plugins?.origin)
+        !usesSpiderGateway && site?.publicCharts == true && plugins != nil && !FeedPreset.fan.matches(plugins?.origin)
     }
 
     var homeKey: String? {
@@ -113,7 +113,7 @@ extension MediaClient {
             // A slow CMS detail call must not hold back the titles or their offline snapshot.
             guard let site = station.site, result.category.isEmpty, site.type == 0 || site.type == 1 else { return }
             try Task.checkCancellation()
-            let filled = try await fillingPosters(result.page, site: site)
+            let filled = try await fillingPosters(result.page, site: site, station: station)
             try Task.checkCancellation()
             guard filled != result.page else { return }
             result.page = filled

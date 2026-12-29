@@ -2,23 +2,22 @@ import SwiftUI
 
 private struct Playback: Identifiable {
     let id = UUID()
-    let listing: Listing
-    let revision: UUID?
-    let line: Line
-    let titles: [String]
     let index: Int
     let seconds: Double
+    let clicked: ContinuousClock.Instant
+    let route: PlaybackRoute
+    let preparation: PlaybackPreparation?
 }
 
 struct DetailView: View {
     @EnvironmentObject private var store: AppStore
     let item: Listing
     @State private var alternate: Listing?
-    @State private var detail: Listing?
-    @State private var loadedRevision: UUID?
+    @State private var detail: PlaybackRoute?
     @Environment(\.scenePhase) private var scenePhase
     @State private var request: UUID? = UUID()
-    @State private var lineIndex = 0
+    @State private var originalDrive = false
+    @State private var reversed = false
     @State private var playback: Playback?
     @State private var switching = false
     @State private var expanded = false
@@ -26,7 +25,8 @@ struct DetailView: View {
 
     private var chosen: Listing { alternate ?? item }
     private var revision: UUID? { store.library.station(chosen.origin)?.revision }
-    private var displayed: Listing { loadedRevision == revision ? detail ?? chosen : chosen }
+    private var loadedRevision: UUID? { detail?.station?.revision }
+    private var displayed: Listing { loadedRevision == revision ? detail?.listing ?? chosen : chosen }
     private var isSaved: Bool { store.library.favorites.contains { $0.id == chosen.id } }
     private var played: Played? { store.library.history.first { $0.id == chosen.id } }
 
@@ -36,8 +36,8 @@ struct DetailView: View {
                 header
                 if let problem {
                     Notice(title: "暂时无法播放", message: problem) { request = UUID() }
-                } else if let detail, loadedRevision == revision, detail.movie.lines.indices.contains(lineIndex) {
-                    options(detail, detail.movie.lines[lineIndex])
+                } else if let detail, loadedRevision == revision {
+                    options(detail)
                 } else {
                     if let station = store.library.station(chosen.origin), station.site?.plugin == .jar {
                         PluginProgress(station: station)
@@ -74,7 +74,9 @@ struct DetailView: View {
         }
         .sheet(isPresented: $switching) {
             SourceChoices(current: displayed) { match in
+                store.cancelPreparation()
                 alternate = match
+                originalDrive = false
                 detail = nil
                 expanded = false
                 problem = nil
@@ -82,7 +84,11 @@ struct DetailView: View {
                 switching = false
             }
         }
-        .onChange(of: revision) { request = UUID() }
+        .onChange(of: revision) { reload() }
+        .onChange(of: store.accountSession) { reload() }
+        .onDisappear {
+            if store.preparation?.key.detail.movie == chosen.movie.id { store.cancelPreparation() }
+        }
         .task(id: request) {
             if let request { await fetch(request) }
         }
@@ -139,19 +145,19 @@ struct DetailView: View {
     }
 
     @ViewBuilder
-    private func options(_ listing: Listing, _ line: Line) -> some View {
-        let saved = played
-        let resumeIndex = saved?.index(in: line) ?? 0
-        let offset = saved?.resume(in: line, at: resumeIndex) ?? 0
-        if line.episodes.indices.contains(resumeIndex) {
-            let first = line.episodes[offset > 0 ? resumeIndex : 0]
+    private func options(_ route: PlaybackRoute) -> some View {
+        let listing = route.listing
+        let line = route.line
+        let startAt = route.startingPoint(played)
+        if let index = startAt.index {
+            let first = line.episodes[index]
             let web = first.webPage?.absoluteString == first.value
             let title =
-                offset > 0
-                ? "续播 \(line.episodes[resumeIndex].name) · \(offset.playTime)"
+                startAt.seconds > 0
+                ? "续播 \(first.name) · \(startAt.seconds.playTime)"
                 : (web ? "在应用内打开原站播放" : "立即播放")
             Button {
-                start(listing, line, offset > 0 ? resumeIndex : 0)
+                start(route, index, seconds: startAt.seconds)
             } label: {
                 Label(title, systemImage: "play.fill").font(.headline)
                     .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
@@ -167,27 +173,96 @@ struct DetailView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
                     ForEach(listing.movie.lines.indices, id: \.self) { i in
-                        Button(listing.movie.lines[i].name) { lineIndex = i }
-                            .buttonStyle(.bordered).controlSize(.large)
-                            .tint(i == lineIndex ? Color.accentColor : Color.secondary)
-                            .accessibilityAddTraits(i == lineIndex ? .isSelected : [])
+                        let option = listing.movie.lines[i]
+                        Button {
+                            select(route.selecting(i, manual: true))
+                        } label: {
+                            VStack(spacing: 3) {
+                                Text(option.name).font(.subheadline.weight(.semibold))
+                                if let station = route.station,
+                                    let stats = PlaybackQuality.shared.entry(
+                                        .init(station, line: option.name, network: PlaybackNetwork.shared.kind))
+                                {
+                                    Text(stats.summary).font(.caption2)
+                                }
+                            }
+                            .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(i == route.lineIndex ? Color.accentColor : Color.secondary)
+                        .accessibilityAddTraits(i == route.lineIndex ? .isSelected : [])
                     }
                 }
             }
         }
+        if line.episodes.first.map(DriveDetail.isPublic) == true {
+            Button("读取原站线路") {
+                originalDrive = true
+                reload()
+            }
+            .frame(minHeight: 44)
+        }
         if line.episodes.count > 1 {
-            Text("选集 · 共 \(line.episodes.count) 集").font(.headline)
-            EpisodeList(titles: line.episodes.map(\.name), selected: saved?.index(in: line)) { index in
-                start(listing, line, index)
+            HStack {
+                Text("选集 · 共 \(line.episodes.count) 集").font(.headline)
+                Spacer()
+                EpisodeOrder(reversed: $reversed)
+            }
+            EpisodeList(groups: route.groups, selected: startAt.selected, reversed: reversed) { index in
+                start(route, index, seconds: startAt.index == index ? startAt.seconds : 0)
             }
         }
     }
 
-    private func start(_ listing: Listing, _ line: Line, _ index: Int) {
-        guard loadedRevision == revision, store.library.isAvailable(listing.origin) else { return }
+    private func reload() {
+        store.cancelPreparation()
+        detail = nil
+        problem = nil
+        request = UUID()
+    }
+
+    private func select(_ active: PlaybackRoute) {
+        detail = active
+        guard scenePhase == .active, playback == nil else { return }
+        let startAt = active.startingPoint(played)
+        guard let index = startAt.index else { return store.cancelPreparation() }
+        guard store.preparation?.matches(active, index: index, resume: startAt.seconds) != true else { return }
+        store.cancelPreparation()
+        store.preparation = PlaybackPreparation(
+            route: active, index: index, resume: startAt.seconds, client: store.client, tapped: false)
+    }
+
+    private func start(_ active: PlaybackRoute, _ index: Int, seconds: Double) {
+        let clicked = ContinuousClock.now
+        guard playback == nil, active.station?.revision == revision, store.library.isAvailable(active.listing.origin),
+            active.line.episodes.indices.contains(index)
+        else { return }
+        if store.preparation?.matches(active, index: index, resume: seconds) != true {
+            store.cancelPreparation()
+        }
+        let ready =
+            store.preparation
+            ?? PlaybackPreparation(
+                route: active, index: index, resume: seconds, client: store.client, tapped: true)
+        ready?.claim()
+        store.preparation = nil
         playback = Playback(
-            listing: listing, revision: revision, line: line, titles: line.episodes.map(\.name), index: index,
-            seconds: played?.resume(in: line, at: index) ?? 0)
+            index: index, seconds: seconds, clicked: clicked, route: active, preparation: ready)
+    }
+
+    @MainActor
+    private func show(_ loaded: Listing, station: Station?, token: UUID) {
+        guard token == request, station?.revision == revision, !Task.isCancelled,
+            loaded.origin == chosen.origin, !loaded.movie.lines.isEmpty
+        else { return }
+        let manual = detail.flatMap {
+            $0.manual && loaded.movie.lines.indices.contains($0.lineIndex) ? $0.lineIndex : nil
+        }
+        let index =
+            manual
+            ?? PlaybackQuality.shared.preferred(
+                loaded.movie.lines, at: station, network: PlaybackNetwork.shared.kind, history: played?.line)
+        select(PlaybackRoute(listing: loaded, station: station, lineIndex: index, manual: manual != nil))
     }
 
     @MainActor
@@ -197,15 +272,20 @@ struct DetailView: View {
         detail = nil
         let station = store.library.station(chosen.origin)
         do {
-            let loaded = try await store.client.details(for: chosen, at: station)
-            guard token == request, station?.revision == revision, !Task.isCancelled else { return }
-            lineIndex = loaded.movie.lines.firstIndex { $0.name == played?.line } ?? 0
-            loadedRevision = station?.revision
-            detail = loaded
+            let loaded: Listing
+            if originalDrive {
+                loaded = try await store.client.details(for: chosen, at: station)
+            } else {
+                loaded = try await store.client.driveDetails(for: chosen, at: station) { partial in
+                    show(partial, station: station, token: token)
+                }
+            }
+            show(loaded, station: station, token: token)
         } catch {
-            if token == request && !Task.isCancelled { problem = error.localizedDescription }
+            if token == request && !Task.isCancelled && detail == nil { problem = error.localizedDescription }
         }
     }
+
 }
 
 private struct PlaybackView: View {
@@ -214,20 +294,16 @@ private struct PlaybackView: View {
     @State private var scoped: URL?
 
     var body: some View {
+        let route = active.route
         PlayerScreen(
-            title: active.listing.movie.name, lineName: active.line.name,
-            queue: active.titles, startIndex: active.index, resume: active.seconds,
-            station: store.library.station(active.listing.origin), listingID: active.listing.id,
-            resolve: { index, _ in try await resolve(index) }
-        ) {
-            index, seconds, duration, finished in
-            store.change(historyOnly: true) {
-                $0.record(
-                    active.listing, line: active.line, index: index, seconds: seconds,
-                    duration: duration, finished: finished)
-            }
-        }
+            title: route.listing.movie.name, lineName: route.line.name,
+            queue: route.groups.titles, startIndex: active.index, resume: active.seconds,
+            station: route.station, listingID: route.listing.id,
+            route: route, clicked: active.clicked, preparation: active.preparation,
+            resolve: { index, _ in try await resolve(index) }, progress: { _, _, _, _ in }
+        )
         .onDisappear {
+            active.preparation?.cancel()
             scoped?.stopAccessingSecurityScopedResource()
             scoped = nil
         }
@@ -235,7 +311,7 @@ private struct PlaybackView: View {
 
     @MainActor
     private func resolve(_ index: Int) async throws -> PlaybackTarget {
-        let origin = active.listing.origin
+        let origin = active.route.listing.origin
         switch origin {
         case .sample:
             guard let url = Bundle.main.url(forResource: "Tide", withExtension: "mp4") else {
@@ -259,33 +335,39 @@ private struct PlaybackView: View {
             return .media(url)
         default:
             let station = store.library.station(origin)
-            guard station?.revision == active.revision else { throw MediaError("订阅已更改，请重新打开影片。") }
-            return try await store.client.playback(for: origin, at: station, line: active.line, index: index)
+            guard station?.revision == active.route.station?.revision else { throw MediaError("订阅已更改，请重新打开影片。") }
+            return try await store.client.playback(for: origin, at: station, line: active.route.line, index: index)
         }
     }
 }
 
-private struct SourceChoices: View {
+struct SourceChoices: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     let current: Listing
+    var feedID: UUID? = nil
+    var close: (() -> Void)? = nil
     let choose: (Listing) -> Void
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    ForEach(store.library.stations.filter { $0.site != nil && $0.id != current.origin && $0.canSearch })
-                    { station in
-                        NavigationLink(station.name, value: station.id)
+                ForEach(store.library.feeds.filter { feedID == nil || $0.id == feedID }) { feed in
+                    let stations = feed.stations(for: .vod).filter { $0.id != current.origin && $0.canSearch }
+                    if !stations.isEmpty {
+                        Section(feed.name) {
+                            ForEach(stations) { station in
+                                NavigationLink(station.name, value: station.id)
+                            }
+                        }
                     }
-                } header: {
-                    Text("用「\(current.movie.name)」搜索其他站点")
                 }
             }
-            .navigationTitle("切换片源")
+            .navigationTitle("换源 · \(current.movie.name)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { if let close { close() } else { dismiss() } }
+                }
             }
             .navigationDestination(for: Origin.self) { origin in
                 results(origin, folder: nil).navigationTitle(store.title(origin))

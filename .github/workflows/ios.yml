@@ -30,16 +30,23 @@ jobs:
         with:
           key: jvm-ios-v1-${{ hashFiles('scripts/tvbox-revision') }}
           path: build/tvbox-silicon/build/AppleRuntime
-      - name: Build and check both Java runtimes
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: scripts-ios-v1-${{ hashFiles('scripts/tvbox-revision', 'scripts/prepare-script-hosts.sh') }}
+          path: |
+            build/tvbox-silicon/build/ApplePython
+            ~/Library/Caches/tvbox-nodejs-mobile
+      - name: Build and check Java, Python and CatPawOpen runtimes
         run: |
           export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
           test -x "$JAVA_HOME/bin/javac"
           export PATH="$JAVA_HOME/bin:$PATH"
-          for tool in autoconf make maven cmake pkgconf; do
+          for tool in autoconf make maven cmake pkgconf python@3.14; do
             brew list --versions "$tool" >/dev/null || brew install "$tool"
           done
           export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
           bash scripts/prepare-tvbox.sh runtime
+          bash scripts/prepare-script-hosts.sh
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
         if: steps.runtime.outputs.cache-hit != 'true'
         with:
@@ -69,7 +76,9 @@ jobs:
         run: bash scripts/prepare-mpv.sh
       - name: Build for iOS Simulator
         if: ${{ !inputs.runtime_only }}
-        run: bash scripts/build-simulator.sh
+        run: |
+          bash scripts/build-simulator.sh
+          bash Tests/Playback/ScriptHosts.sh build/Simulator/Build/Products/Debug-iphonesimulator/YuanyuanTV.app
       - name: Test plugins and both playback engines on the simulator
         if: ${{ !inputs.runtime_only }}
         timeout-minutes: 35

@@ -150,6 +150,29 @@ final class NavigationTests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.25)
         XCTAssertEqual(try elapsedSeconds(), held, "暂停后进度仍在变化")
 
+        if landscape {
+            tap(app.buttons["选集"])
+        } else {
+            tap(app.buttons["取消收藏"])
+            tap(app.buttons["收藏"])
+        }
+        tap(app.buttons["正序"])
+        XCTAssertTrue(app.buttons["倒序"].waitForExistence(timeout: 3))
+        let first = app.buttons["第1集"]
+        let last = app.buttons["第3集"]
+        XCTAssertTrue(first.isSelected, "排序改变了当前集")
+        XCTAssertTrue(
+            last.frame.minY < first.frame.minY
+                || (last.frame.minY == first.frame.minY && last.frame.minX < first.frame.minX))
+        tap(app.buttons["倒序"])
+        if landscape { tap(app.buttons["完成"]) }
+        tap(menu)
+        tap(app.buttons["播放信息"])
+        XCTAssertTrue(app.staticTexts["播放信息"].waitForExistence(timeout: 3))
+        tap(app.buttons["完成"])
+        XCTAssertTrue(play.waitForExistence(timeout: 3))
+        XCTAssertEqual(try elapsedSeconds(), held, "浏览选集和播放信息时进度发生变化")
+
         play.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5)).tap()
         Thread.sleep(forTimeInterval: 1.5)
         pauseAtEdge()

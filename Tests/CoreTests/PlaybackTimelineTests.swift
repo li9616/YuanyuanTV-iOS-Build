@@ -3,6 +3,15 @@ import XCTest
 @testable import YuanyuanTV
 
 final class PlaybackTimelineTests: XCTestCase {
+    func testCountdownIsDisplayOnlyAndLimitedToTheFinalFiveSeconds() throws {
+        let timeline = try XCTUnwrap(PlaybackTimeline(duration: 100, end: 84))
+        XCTAssertNil(timeline.countdown(at: 54, rate: 2))
+        XCTAssertEqual(timeline.countdown(at: 75, rate: 2), 5)
+        XCTAssertEqual(timeline.countdown(at: 83.8, rate: 1), 1)
+        XCTAssertNil(timeline.countdown(at: 84, rate: 1))
+        XCTAssertNil(timeline.countdown(at: 83, rate: 0))
+    }
+
     func testLiveOrMissingDurationHasNoSeekBar() {
         for duration in [0.0, -1.0, .nan, .infinity] {
             XCTAssertNil(PlaybackTimeline(duration: duration))

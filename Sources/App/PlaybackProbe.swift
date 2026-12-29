@@ -167,6 +167,7 @@
                 let (count, _) = try await URLSession.shared.data(from: countURL)
                 guard count == Data("1".utf8) else { throw MediaError("repeated HLS playlist fetch") }
                 report("HLS playlist fetched once")
+                try await checkPreparation(client)
                 let sample = try await prepareSample(offlineAudio: arguments.contains("-offlineAudio"))
                 try await checkDriveRetry(sample)
                 try await checkUnsupportedVideo()
@@ -224,6 +225,9 @@
                 try await checkCompatibility(sample, presentation)
                 try await checkPlayerScreen(
                     client: client, library: library, sample: sample, presentation: presentation)
+                stage = "Python, CatPawOpen and gateway"
+                try await ScriptHostsProbe.run()
+                report(stage)
                 report("PASS")
             } catch { report("FAIL \(stage) \(error.localizedDescription)") }
         }
@@ -405,17 +409,22 @@
             let header = try await file.read(at: 0, count: 8)
             let after = adapter.receivedBytes
             await input.close()
-            guard header.suffix(4) == Data("ftyp".utf8), received == after else {
+            // Closing the retiring mpv input cannot invalidate the AVPlayer session's cache.
+            guard let resumed = await CloudStreams.remuxSource(for: channel.url),
+                try await resumed.read(at: 0, count: 8) == header, adapter.receivedBytes == after,
+                header.suffix(4) == Data("ftyp".utf8), received == after
+            else {
                 throw MediaError("drive header fetched twice during handoff")
             }
             report(stage)
             adapter.stop()
             guard !Remux.isRemuxed(url) else { throw MediaError("leaked drive adapter") }
+            let firstChunk = Int64(ProcessInfo.processInfo.arguments.contains("-cloudChunk1MiB") ? 1 : 2) << 20
             try await waitForPlayer("drive front index received", seconds: 5) {
-                guard let bytes = CloudStreams.transfer(for: front)?.received, bytes <= 2 << 20 else {
+                guard let bytes = CloudStreams.transfer(for: front)?.received, bytes <= firstChunk else {
                     throw MediaError("unexpected drive range for front index")
                 }
-                return bytes == 2 << 20
+                return bytes == firstChunk
             }
         }
 
@@ -801,10 +810,74 @@
             throw MediaError("no visible frame after stalled first segment")
         }
 
+        private static func checkPreparation(_ client: MediaClient) async throws {
+            stage = "current episode preparation"
+            let api = URL(string: "http://127.0.0.1:18746/prepare")!
+            let station = Station(
+                id: .site(UUID(), "prepare"), revision: UUID(), name: "Test",
+                site: Site(key: "prepare", name: "Test", api: api, type: 4), channels: [])
+            let line = Line(
+                name: "VOD",
+                episodes: [
+                    Episode(name: "第1集", value: "current"), Episode(name: "第2集", value: "next"),
+                ])
+            let movie = Movie(id: "prepare", name: "Tide", remark: "", summary: "", lines: [line])
+            let route = PlaybackRoute(
+                listing: Listing(origin: station.id, movie: movie), station: station, lineIndex: 0, manual: false)
+            guard
+                PlaybackPreparation(
+                    route: route, index: 0, resume: 0, client: client, tapped: false, allowsPreparation: { false }
+                ) == nil,
+                let ready = PlaybackPreparation(
+                    route: route, index: 0, resume: 0, client: client, tapped: false, allowsPreparation: { true }),
+                ready.matches(route, index: 0, resume: 0), !ready.matches(route, index: 1, resume: 0)
+            else { throw MediaError("unexpected episode prepared or prewarming unavailable") }
+            defer { ready.cancel() }
+            func counts() async throws -> [String: Int] {
+                let (data, _) = try await URLSession.shared.data(
+                    from: api.deletingLastPathComponent().appendingPathComponent("hls-count"))
+                return try JSONDecoder().decode([String: Int].self, from: data)
+            }
+            for _ in 0..<50 {
+                if try await counts()["prepare/0.ts"] != nil { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let before = try await counts()
+            guard before["prepare/0.ts"] == 1, before["prepare/1.ts"] == nil, before["prepare/next"] == nil,
+                let result = try await ready.take(), case .media(let url, _) = result.target,
+                let local = result.playlist,
+                try await ready.take() == nil
+            else { throw MediaError("wrong speculative window or duplicate preparation") }
+            let adapter = PluginPlayback(Channel(name: "Tide", url: url), prefetchVOD: true, prepared: local) { nil }
+            defer { adapter.stop() }
+            let item = try await adapter.prepare()
+            guard (item.asset as? AVURLAsset)?.url == local.url,
+                case .playlist(let reused) = try await adapter.prepareCompatibility(reusing: true), reused == local.url,
+                (try await adapter.prepare().asset as? AVURLAsset)?.url == local.url
+            else { throw MediaError("engine switch discarded the playlist") }
+            let (data, _) = try await URLSession.shared.data(from: local.url)
+            let entries = String(decoding: data, as: UTF8.self).split(separator: "\n").filter { !$0.hasPrefix("#") }
+            guard entries.count == 5, let first = URL(string: String(entries[0]), relativeTo: local.url)?.absoluteURL,
+                local.proxy.serves(first), !(try await URLSession.shared.data(from: first).0.isEmpty)
+            else { throw MediaError("opening segment not served by prepared proxy") }
+            for _ in 0..<50 {
+                let hits = try await counts()
+                if hits["prepare/1.ts"] == 1, hits["prepare/2.ts"] == 1 {
+                    guard hits["prepare/current"] == 1, hits["prepare/current.m3u8"] == 1, hits["prepare/0.ts"] == 1,
+                        hits["prepare/3.ts"] == nil, hits["prepare/4.ts"] == nil, hits["prepare/next"] == nil
+                    else { throw MediaError("extra episode or duplicate opening requests") }
+                    report("current episode prepared once, adapter reused")
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            throw MediaError("missing VOD segment read-ahead")
+        }
+
         private static func checkEpisodeLayout() throws {
             stage = "episode layout"
             func height(_ names: [String], width: CGFloat) -> CGFloat {
-                let view = EpisodeList(titles: names, selected: nil) { _ in }
+                let view = EpisodeList(groups: EpisodeGroups(names), selected: nil) { _ in }
                 let host = UIHostingController(rootView: view)
                 return host.sizeThatFits(in: CGSize(width: width, height: 2000)).height
             }
@@ -1074,6 +1147,7 @@
             PlaybackSkip(opening: 9, ending: 10).save(for: id)
             defer { PlaybackSkip().save(for: id) }
             var completed = [Int]()
+            var requested = [Int]()
             var ends = [Double]()
             var displayed = Set<Int>()
             var firstPlayer: AVPlayer?
@@ -1082,6 +1156,10 @@
                 title: movie.name, lineName: line.name,
                 queue: line.episodes.map(\.name), startIndex: 0, resume: 1, station: station, listingID: id,
                 resolve: { index, _ in
+                    guard index == completed.count, index == requested.count else {
+                        throw MediaError("duplicate or premature episode request")
+                    }
+                    requested.append(index)
                     selectedAt = .now
                     opened = selectedAt
                     if index == 0 { return .media(sample) }
@@ -1119,6 +1197,8 @@
                         ends.allSatisfy({ (13.5...14.5).contains($0) })
                     else { throw MediaError("wrong skip boundaries or duplicate completion") }
                     report("player screen episode 2 playing")
+                    guard requested == [0, 1] else { throw MediaError("unexpected episode request order") }
+                    report("next episode resolved only after completion")
                     return
                 }
                 try await Task.sleep(for: .milliseconds(100))

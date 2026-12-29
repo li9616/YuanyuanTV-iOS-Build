@@ -30,6 +30,8 @@ struct CatalogDestination: View {
                     .cinemaBackground()
             } else if station.site?.plugin != nil && station.plugins == nil {
                 Text("请先在「设置 → 片源」信任此订阅，才能运行插件。")
+            } else if station.usesSpiderGateway, item.movie.action != nil {
+                Text("该站点已交给安卓网关，请在安卓端配置。")
             } else if let action = item.movie.action {
                 PluginSetting(station: station, action: action).navigationTitle(item.movie.name)
             } else if item.movie.folder == true {
@@ -74,12 +76,14 @@ struct PluginProgress: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            if station.plugins != nil {
+            if station.usesSpiderGateway {
+                ProgressView("正在通过安卓网关读取\(station.name)…")
+            } else if station.plugins != nil {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     let progress = station.pluginProgress
                     ProgressView(value: progress?.fraction) { Text(status(progress)) }
-                    if progress?.stage == .converting {
-                        Text("首次转换完成后会保存在本机。").font(.footnote).foregroundStyle(.secondary)
+                    if let progress, let detail = detail(progress) {
+                        Text(detail).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
             } else {
@@ -91,16 +95,32 @@ struct PluginProgress: View {
 
     private func status(_ progress: PluginPreparation.Snapshot?) -> String {
         guard let progress else { return "正在读取\(station.name)…" }
+        if progress.host?.isEmpty == false { return "正在等待站点响应…" }
         switch progress.stage {
-        case .checking, .verifying: return "正在检查插件…"
-        case .queued: return "等待其他站点完成…"
+        case .checking: return "正在检查本机插件…"
+        case .verifying: return "正在校验插件…"
+        case .queued:
+            if station.site?.plugin == .jar, !PluginPreparation.runtimeReady { return "正在启动 Java 运行环境…" }
+            return "正在等待其他站点完成…"
         case .downloading: return "正在下载插件…"
         case .preparing: return "正在启动站点…"
         case .reusing: return "正在使用本机插件…"
-        case .converting: return "正在转换插件 · \(progress.converted) 项"
+        case .converting: return "正在转换插件…"
         case .loading: return "正在读取\(station.name)…"
         @unknown default: return "加载中…"
         }
+    }
+
+    private func detail(_ progress: PluginPreparation.Snapshot) -> String? {
+        if progress.stage == .downloading, progress.received > 0 {
+            let received = ByteCountFormatter.string(fromByteCount: progress.received, countStyle: .file)
+            guard let expected = progress.expected, expected > 0 else { return "已下载 \(received)" }
+            return "\(received) / \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))"
+        }
+        if progress.converted > 0 || progress.reused > 0 {
+            return "已转换 \(progress.converted) 个类 · 已复用 \(progress.reused) 个类"
+        }
+        return progress.stage == .converting ? "首次转换完成后会保存在本机。" : nil
     }
 }
 
