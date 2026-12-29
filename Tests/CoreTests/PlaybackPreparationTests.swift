@@ -70,20 +70,63 @@ final class PlaybackPreparationTests: XCTestCase {
 
     func testClearStopsLateRequestsAndOneCancelledWaiterDoesNotCancelOthers() async throws {
         let cache = RequestCache<String, Int>(limit: 4, ttl: .seconds(10))
-        let counter = Requests()
-        let first = Task { try await cache.value("x") { try await counter.load() } }
-        let other = Task { try await cache.value("x") { try await counter.load() } }
-        try await Task.sleep(for: .milliseconds(10))
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let joined = expectation(description: "Both callers entered the cache")
+        joined.expectedFulfillmentCount = 2
+        @Sendable func request(_ cache: isolated RequestCache<String, Int>) async throws -> Int {
+            joined.fulfill()
+            return try await cache.value("x") {
+                for await _ in gate {}
+                try Task.checkCancellation()
+                return 1
+            }
+        }
+        let first = Task { try await request(cache) }
+        let other = Task { try await request(cache) }
+        await fulfillment(of: [joined], timeout: 5)
         first.cancel()
+        release.finish()
         let value = try await other.value
         XCTAssertEqual(value, 1)
-        if case .success = await first.result { XCTFail("cancelled waiter received content") }
-        let stale = Task { try await cache.value("y") { try await counter.load() } }
-        try await Task.sleep(for: .milliseconds(10))
+        guard case .failure(is CancellationError) = await first.result else {
+            return XCTFail("cancelled waiter received content")
+        }
+
+        let (late, finish) = AsyncStream<Void>.makeStream()
+        let started = expectation(description: "Second request started")
+        let stale = Task {
+            try await cache.value("y") {
+                started.fulfill()
+                for await _ in late {}
+                return 2
+            }
+        }
+        await fulfillment(of: [started], timeout: 5)
         await cache.clear()
-        _ = await stale.result
+        finish.finish()
+        guard case .failure(is CancellationError) = await stale.result else {
+            return XCTFail("cleared request received content")
+        }
         let cached = await cache.cached("y")
         XCTAssertNil(cached)
+    }
+
+    func testCancellationDuringResultDeliveryWinsOverSuccess() async {
+        let (caches, sender) = AsyncStream<RequestCache<String, Int>>.makeStream()
+        let caller = Task {
+            for await cache in caches { return try await cache.value("x") { 1 } }
+            throw MediaError("missing cache")
+        }
+        // keep runs after the flight is removed, immediately before the waiters are resumed.
+        let cache = RequestCache<String, Int>(limit: 1, ttl: .seconds(10)) { _ in
+            caller.cancel()
+            return true
+        }
+        sender.yield(cache)
+        sender.finish()
+        guard case .failure(is CancellationError) = await caller.result else {
+            return XCTFail("a cancelled page consumed the completed response")
+        }
     }
 
     func testPrewarmingRequiresReadOnlyPlaybackAndNeverGuessesAnAdjacentEpisode() {

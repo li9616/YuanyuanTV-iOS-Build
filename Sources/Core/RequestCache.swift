@@ -42,7 +42,7 @@ actor RequestCache<Key: Hashable & Sendable, Value: Sendable> {
         try Task.checkCancellation()
         if let value = cached(key) { return value }
         let waiter = UUID()
-        return try await withTaskCancellationHandler {
+        let value: Value = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 if flights[key] != nil {
                     flights[key]?.waiters[waiter] = continuation
@@ -64,6 +64,9 @@ actor RequestCache<Key: Hashable & Sendable, Value: Sendable> {
         } onCancel: {
             Task { await self.cancel(waiter, for: key) }
         }
+        // Completion can drain the waiters before the actor processes cancel(_:for:).
+        try Task.checkCancellation()
+        return value
     }
 
     private func cancel(_ waiter: UUID, for key: Key) {
