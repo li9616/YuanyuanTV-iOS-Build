@@ -55,8 +55,10 @@ struct DetailView: View {
             .frame(maxWidth: .infinity)
         }
         .cinemaBackground()
+        .accessibilityHidden(playback != nil)
         .navigationTitle("影片详情")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(playback == nil ? .visible : .hidden, for: .navigationBar)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if store.library.stations.contains(where: { $0.site != nil && $0.id != chosen.origin && $0.canSearch })

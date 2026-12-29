@@ -203,6 +203,8 @@ struct PlayerScreen: View {
             .position(x: size.width / 2, y: size.height / 2)
             .persistentSystemOverlays(wide && UIDevice.current.userInterfaceIdiom == .phone ? .hidden : .automatic)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
         .interactiveDismissDisabled(layout.isLocked || panel != nil)
         .alert("无法切换站源", isPresented: Binding(get: { sourceIssue != nil }, set: { if !$0 { sourceIssue = nil } })) {
             Button("知道了", role: .cancel) {}
