@@ -172,6 +172,8 @@
                 try await checkDriveRetry(sample)
                 try await checkUnsupportedVideo()
                 try await checkSearchLayout(document, playlist: playlist, sample: sample)
+                // A restored VOD home opens on launch too. Keep it off the JAR being warmed.
+                library.select(.site(feed.id, "slow"))
                 library.select(live.id)
                 library.toggleFavorite(Listing(origin: live.id, movie: video))
                 library.record(
@@ -1208,6 +1210,10 @@
 
         private static func checkWarmUp() async throws {
             stage = "startup from playlist"
+            let saved = try Library.read(from: URL.applicationSupportDirectory.appendingPathComponent("library.json"))
+            guard saved.homeStation?.site?.key == "slow", case .playlist? = saved.liveStation?.id,
+                saved.warmUpCandidates.contains(where: { $0.site?.key == "jar" })
+            else { throw MediaError("expected plain home, live playlist and a trusted JAR") }
             let started = ContinuousClock.now
             for _ in 0..<300 {
                 if PluginPreparation.runtimeReady {
@@ -1219,7 +1225,9 @@
                 }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            throw MediaError("no automatic JAR startup while browsing a plain playlist")
+            let diagnostics = await Diagnostics.shared.snapshot()
+            let attempted = diagnostics.entries.contains { $0.category == "jar.warm" }
+            throw MediaError("JAR startup missing, ready=\(PluginPreparation.runtimeReady), attempted=\(attempted)")
         }
 
         private static let testLibrary = URL.documentsDirectory.appendingPathComponent("test-library.json")

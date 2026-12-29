@@ -114,21 +114,28 @@ final class PictureInPicture: NSObject, ObservableObject, AVPictureInPictureCont
         skip = nil
     }
 
-    func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        if self.controller === controller { ended() }
+    private nonisolated func finish(_ controller: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            guard let self, self.controller === controller else { return }
+            self.ended()
+        }
     }
 
-    func pictureInPictureController(
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        finish(controller)
+    }
+
+    nonisolated func pictureInPictureController(
         _ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error
     ) {
-        if self.controller === controller { ended() }
+        finish(controller)
     }
 
-    func pictureInPictureController(
+    nonisolated func pictureInPictureController(
         _ controller: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
-        completionHandler(self.controller === controller)
+        Task { @MainActor [weak self] in completionHandler(self?.controller === controller) }
     }
 
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController, setPlaying playing: Bool) {
